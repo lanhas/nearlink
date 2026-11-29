@@ -5,6 +5,7 @@
 First published release with Linux packages; 0.2.0 was tagged but stopped by the release checks.
 
 - A periodic reconnect round that was still waiting when the node stopped read the closed database; quitting or updating with an offline device could raise an error.
+- Quitting while a file was arriving could run the pending window refresh after the database closed; the refresh is now cancelled when the node stops, and stopping twice (quitting again, or quitting during an update) shuts down only once.
 - Windows updates: once the new version reports healthy, cleanup is retried and never rolls the update back; the result is written last.
 
 ## 0.2.0 — 2026-11-29

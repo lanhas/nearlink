@@ -31,6 +31,7 @@ let updater: UpdateController | undefined
 let preferences: PreferenceService | undefined
 let tray: ReturnType<typeof createTray> | undefined
 let quitting = false
+let stopping = false
 let stopped = false
 let refresh: ReturnType<typeof setTimeout> | undefined
 let badge = 0
@@ -46,10 +47,7 @@ else {
     quitting = true
     if (!stopped && node) {
       event.preventDefault()
-      void node.stop().finally(() => {
-        stopped = true
-        app.quit()
-      })
+      void stopNode().finally(() => app.quit())
     }
   })
   void app
@@ -77,8 +75,18 @@ function showPanel(panel: 'updates' | 'settings', check = false): void {
   if (check) void updater?.check()
 }
 
+/** Stops the LAN node. Its database closes at the end, so a refresh still scheduled must not run. */
+function stopNode(): Promise<void> {
+  clearTimeout(refresh)
+  refresh = undefined
+  stopping = true
+  return node!.stop().finally(() => {
+    stopped = true
+  })
+}
+
 function scheduleRefresh(): void {
-  if (refresh) return
+  if (refresh || stopping) return
   refresh = setTimeout(() => {
     refresh = undefined
     send('nearlink:changed')
@@ -140,8 +148,7 @@ async function start(): Promise<void> {
   updater = await createUpdater({
     resources,
     shutdown: async () => {
-      await node!.stop()
-      stopped = true
+      await stopNode()
       quitting = true
     }
   })

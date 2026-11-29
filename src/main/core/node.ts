@@ -99,6 +99,7 @@ export class LanNode extends EventEmitter {
   private speed = new Map<string, number>()
   private autoImages = new Set<string>()
   private stopping = false
+  private stopped?: Promise<void>
   private ticking = false
   private presence = ''
   private receivedRate = new Map<string, { start: number; count: number }>()
@@ -859,7 +860,12 @@ export class LanNode extends EventEmitter {
     this.store.updateTransfer(id, { state: 'cancelled', progress: 0, error: '' })
     this.changed()
   }
-  async stop(): Promise<void> {
+  /** Stops the node and closes its database; later calls wait for the same shutdown. */
+  stop(): Promise<void> {
+    this.stopped ??= this.shutdown()
+    return this.stopped
+  }
+  private async shutdown(): Promise<void> {
     this.stopping = true
     clearInterval(this.timer)
     this.discovery?.stop()

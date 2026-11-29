@@ -349,7 +349,7 @@ test('editable profile, local notes and paginated history persist in SQLite', as
   }
 })
 
-test('stopping while a reconnect round waits leaves nothing touching the closed database', async () => {
+test('stopping, even twice, while a reconnect round waits leaves nothing touching the closed database', async () => {
   // A saved device whose TLS handshake stalls keeps the round waiting while the node stops,
   // as an offline device does when the app quits or installs an update.
   const stall = createTcpServer((socket) => setTimeout(() => socket.destroy(), 300))
@@ -362,6 +362,8 @@ test('stopping while a reconnect round waits leaves nothing touching the closed 
     const port = (stall.address() as AddressInfo).port
     node.store.upsertPeer({ ...b.profile, id: 'e'.repeat(64), name: 'Stalled' }, '127.0.0.1', port)
     await node.updateProfile({ ...node.profile, status: '正在退出' }) // starts a reconnect round
+    // Quitting twice, or quitting while an update shuts the node down, stops it only once.
+    await Promise.all([node.stop(), node.stop()])
     await node.stop()
     await new Promise((resolve) => setTimeout(resolve, 200))
     assert.deepEqual(failures, [])
