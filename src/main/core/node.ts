@@ -236,6 +236,9 @@ export class LanNode extends EventEmitter {
     } finally {
       this.ticking = false
     }
+    // stop() closes the database once pending connections settle, which can be while this
+    // round was still waiting for them.
+    if (this.stopping) return
     // Presence is time based; refresh the interface only when the online set changed.
     const presence = this.store
       .peers()

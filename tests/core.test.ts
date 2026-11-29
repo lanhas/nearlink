@@ -4,6 +4,7 @@ import { mkdtemp, open, readFile, rm, stat, writeFile, appendFile } from 'node:f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import https from 'node:https'
+import { createServer as createTcpServer, type AddressInfo } from 'node:net'
 import { randomUUID } from 'node:crypto'
 import { LanNode, CHUNK_SIZE } from '../src/main/core/node'
 import { MAX_ACTIVE_RECEIVES } from '../src/shared/types'
@@ -345,5 +346,27 @@ test('editable profile, local notes and paginated history persist in SQLite', as
     assert.equal(restarted.store.db.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok')
   } finally {
     await restarted.stop()
+  }
+})
+
+test('stopping while a reconnect round waits leaves nothing touching the closed database', async () => {
+  // A saved device whose TLS handshake stalls keeps the round waiting while the node stops,
+  // as an offline device does when the app quits or installs an update.
+  const stall = createTcpServer((socket) => setTimeout(() => socket.destroy(), 300))
+  await new Promise<void>((resolve) => stall.listen(0, '127.0.0.1', resolve))
+  const node = await create('Quitting')
+  const failures: unknown[] = []
+  const record = (error: unknown) => failures.push(error)
+  process.on('unhandledRejection', record)
+  try {
+    const port = (stall.address() as AddressInfo).port
+    node.store.upsertPeer({ ...b.profile, id: 'e'.repeat(64), name: 'Stalled' }, '127.0.0.1', port)
+    await node.updateProfile({ ...node.profile, status: '正在退出' }) // starts a reconnect round
+    await node.stop()
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    assert.deepEqual(failures, [])
+  } finally {
+    process.off('unhandledRejection', record)
+    await new Promise<void>((resolve) => stall.close(() => resolve()))
   }
 })
