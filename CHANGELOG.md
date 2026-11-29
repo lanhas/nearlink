@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1 — 2026-11-29
+
+First published release with Linux packages; 0.2.0 was tagged but stopped by the release checks.
+
+- A periodic reconnect round that was still waiting when the node stopped read the closed database; quitting or updating with an offline device could raise an error.
+- Windows updates: once the new version reports healthy, cleanup is retried and never rolls the update back; the result is written last.
+
 ## 0.2.0 — 2026-11-29
 
 - Linux x64 packages: `.deb` for Ubuntu/Debian with desktop entry, hicolor icons and AppArmor profile, plus an AppImage. Package file modes are normalized; the Electron archive ships world-writable files.
