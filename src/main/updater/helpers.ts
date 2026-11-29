@@ -79,9 +79,10 @@ while [ ! -f "$job/healthy.json" ]; do
   fi
   sleep 0.2
 done
-printf '%s' '{"status":"complete"}' > "$job/result.json"
 if [ -n "$stage" ]; then /bin/rm -rf "$stage"; else /bin/rm -f "$backup"; fi
 /bin/rm -f "$package"
+# Written last, so it marks a finished update including cleanup.
+printf '%s' '{"status":"complete"}' > "$job/result.json"
 `
 
 // After a package install: wait for the running version to exit, then start the new one.
