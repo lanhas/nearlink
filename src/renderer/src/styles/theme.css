@@ -1,0 +1,217 @@
+/*
+ * Design tokens. Every color is defined once with light-dark(); the scheme follows
+ * data-theme when the app has set it, and the system preference before that.
+ * --bg and --frame are mirrored in src/main/window.ts for the native window colors.
+ */
+:root {
+  color-scheme: light dark;
+  --font-sans:
+    system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', 'Source Han Sans SC',
+    'WenQuanYi Micro Hei', 'WenQuanYi Zen Hei', Ubuntu, Cantarell, 'Helvetica Neue', Arial, sans-serif,
+    'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji';
+  --font-mono:
+    ui-monospace, 'SF Mono', SFMono-Regular, Menlo, 'Cascadia Mono', Consolas, 'Ubuntu Mono',
+    'DejaVu Sans Mono', 'Liberation Mono', monospace;
+
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-md: 13px;
+  --text-base: 14px;
+  --text-lg: 16px;
+  --radius-sm: 6px;
+  --radius: 8px;
+  --radius-lg: 12px;
+  --titlebar-height: 40px;
+  --rail-width: 64px;
+  --sidebar-width: 280px;
+  --details-width: 300px;
+
+  --bg: light-dark(#f8f7f3, #23251f);
+  --frame: light-dark(#ecebe4, #1a1c17);
+  --side: light-dark(#f2f1eb, #1f211c);
+  --panel: light-dark(#ffffff, #2a2d26);
+  --raised: light-dark(#ffffff, #2b2e27);
+  --line: light-dark(#e3e2da, #34372f);
+  --line-strong: light-dark(#d2d1c7, #43473c);
+  --text: light-dark(#2e312a, #e4e3da);
+  --sub: light-dark(#5b5e54, #b4b7a8);
+  --muted: light-dark(#73766b, #93978a);
+  --faint: light-dark(#a3a59b, #6c7064);
+  --hover: light-dark(rgb(60 64 50 / 0.06), rgb(230 235 215 / 0.06));
+  --hover-soft: light-dark(rgb(60 64 50 / 0.025), rgb(230 235 215 / 0.03));
+  --pressed: light-dark(rgb(60 64 50 / 0.1), rgb(230 235 215 / 0.1));
+  --selected: light-dark(#e3e7d9, #333b2c);
+  --accent: light-dark(#4c5e42, #a6bb8b);
+  --accent-hover: light-dark(#5d7151, #b7cb9d);
+  --accent-soft: light-dark(#e7ecdf, #2f3827);
+  --accent-text: light-dark(#43543a, #bacda2);
+  --on-accent: light-dark(#ffffff, #1b2215);
+  --focus: light-dark(rgb(76 94 66 / 0.5), rgb(166 187 139 / 0.55));
+  --success: light-dark(#2e955a, #57c487);
+  --warning: light-dark(#8f6a26, #d7b066);
+  --warning-soft: light-dark(#f5eddb, #3a3322);
+  --danger: light-dark(#ad4b32, #e5947c);
+  --highlight: light-dark(rgb(213 180 90 / 0.2), rgb(213 180 90 / 0.13));
+  --mark: light-dark(rgb(213 180 90 / 0.4), rgb(213 180 90 / 0.35));
+  --overlay: light-dark(rgb(25 27 22 / 0.3), rgb(0 0 0 / 0.5));
+  --shadow-sm: 0 1px 2px light-dark(rgb(30 33 25 / 0.06), rgb(0 0 0 / 0.25));
+  --shadow: 0 6px 20px light-dark(rgb(30 33 25 / 0.08), rgb(0 0 0 / 0.3));
+  --shadow-lg: 0 24px 64px light-dark(rgb(30 33 25 / 0.18), rgb(0 0 0 / 0.5));
+  --toast-bg: light-dark(#2e312a, #ecebe3);
+  --toast-text: light-dark(#f4f3ee, #23251f);
+  --toast-success: light-dark(#8fd3a8, #2e955a);
+  --toast-danger: light-dark(#f0a58f, #ad4b32);
+
+  --tone-image: light-dark(#4f74a8, #8fb0dd);
+  --tone-video: light-dark(#7f5fa8, #b79bdc);
+  --tone-audio: light-dark(#a0577f, #d796bb);
+  --tone-pdf: light-dark(#b05a40, #e39a82);
+  --tone-archive: light-dark(#9a7429, #d6b46b);
+  --tone-code: light-dark(#3f7f7a, #86c4be);
+  --tone-doc: light-dark(#4c5e42, #a6bb8b);
+  --tone-other: light-dark(#6b6e64, #a9ac9f);
+}
+:root[data-theme='light'] {
+  color-scheme: light;
+}
+:root[data-theme='dark'] {
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+html,
+body,
+#root {
+  height: 100%;
+}
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+h1,
+h2,
+h3,
+h4,
+p {
+  margin: 0;
+  font-weight: inherit;
+}
+strong {
+  font-weight: 600;
+}
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+button {
+  border: 0;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+}
+button:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+svg {
+  flex: none;
+}
+button,
+.titlebar,
+.rail,
+.sidebar,
+.chat-header,
+.page-head,
+.tabs {
+  user-select: none;
+}
+code,
+kbd {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+kbd {
+  display: inline-block;
+  min-width: 18px;
+  padding: 0 5px;
+  border: 1px solid var(--line-strong);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  background: var(--panel);
+  color: var(--sub);
+  font-size: var(--text-xs);
+  line-height: 16px;
+  text-align: center;
+}
+a {
+  color: inherit;
+}
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+:focus:not(:focus-visible) {
+  outline: none;
+}
+::selection {
+  background: var(--mark);
+}
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: 8px;
+  background: var(--line-strong) padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--faint) padding-box;
+}
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+.muted {
+  color: var(--muted);
+}
+.spin {
+  animation: spin 0.9s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes fade {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

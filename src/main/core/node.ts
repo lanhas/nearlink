@@ -11,9 +11,14 @@ import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { z } from 'zod'
 import {
+  AUTO_IMAGE_BYTES,
   COLORS,
+  DEFAULT_PORT,
   IMAGE_TYPES,
+  MAX_ACTIVE_RECEIVES,
   type ConversationInfo,
+  type HistoryPage,
+  type Platform,
   type Profile,
   type ProfileUpdate,
   type Snapshot,
@@ -25,9 +30,12 @@ import { Discovery, isLanAddress, localAddresses } from './discovery'
 import { describeFile, hashFile, safeName } from './files'
 import { directId, Store } from './store'
 
-export const DEFAULT_PORT = 45876
+export { DEFAULT_PORT }
 export const CHUNK_SIZE = 4 * 1024 * 1024
 const MAX_BODY = 2 * 1024 * 1024
+/** Transfers listed in a snapshot; older attachments are loaded with their history page. */
+const RECENT_TRANSFERS = 300
+export type NodeSnapshot = Omit<Snapshot, 'version' | 'preferences' | 'canOpenAtLogin'>
 const helloSchema = z.object({
   v: z.literal(1),
   profile: profileSchema,
@@ -37,6 +45,11 @@ const receiptSchema = z.object({
   state: z.enum(['transferring', 'paused', 'complete', 'failed', 'cancelled']),
   progress: z.number().int().nonnegative()
 })
+interface Waiting {
+  promise: Promise<void>
+  resolve: () => void
+  reject: (error: unknown) => void
+}
 export interface NodeOptions {
   dataDir: string
   name?: string
@@ -81,9 +94,13 @@ export class LanNode extends EventEmitter {
   private connecting = new Map<string, Promise<string>>()
   private lastAttempt = new Map<string, number>()
   private active = new Map<string, { controller: AbortController; promise: Promise<void> }>()
+  /** Receives requested while all slots are busy, in request order. */
+  private waiting = new Map<string, Waiting>()
   private speed = new Map<string, number>()
   private autoImages = new Set<string>()
   private stopping = false
+  private ticking = false
+  private presence = ''
   private receivedRate = new Map<string, { start: number; count: number }>()
   private constructor(
     readonly options: NodeOptions,
@@ -98,9 +115,7 @@ export class LanNode extends EventEmitter {
       status: '在附近，随时连接',
       color: COLORS[0],
       avatar: '',
-      platform: ['darwin', 'win32'].includes(process.platform)
-        ? (process.platform as 'darwin' | 'win32')
-        : 'linux'
+      platform: (['darwin', 'win32'].includes(process.platform) ? process.platform : 'linux') as Platform
     })
     this.store.offlineAll()
   }
@@ -110,17 +125,31 @@ export class LanNode extends EventEmitter {
   get profile(): Profile {
     return this.store.profile
   }
-  snapshot(): Snapshot {
+  snapshot(): NodeSnapshot {
+    const queued = [...this.waiting.keys(), ...this.autoImages]
     return {
       profile: this.profile,
       peers: this.store.peers(),
       conversations: this.store.conversations(),
-      transfers: this.store.transfers().map((f) => ({ ...f, speed: this.speed.get(f.id) || 0 })),
+      transfers: this.store.transfers(RECENT_TRANSFERS, queued).map((f) => this.decorate(f)),
+      transferStats: { ...this.store.transferStats(), queued: queued.length },
       addresses: localAddresses(),
       port: this.port,
       dataPath: this.options.dataDir,
-      discoveryError: this.discoveryError,
-      version: '0.1.0'
+      discoveryError: this.discoveryError
+    }
+  }
+  /** One page of messages, newest last, with the live state of their attachments. */
+  history(conversationId: string, before?: number): HistoryPage {
+    const messages = this.store.messages(conversationId, before)
+    const ids = messages.filter((m) => m.attachments.length).map((m) => m.id)
+    return { messages, transfers: this.store.transfersFor(ids).map((f) => this.decorate(f)) }
+  }
+  private decorate(file: Transfer): Transfer {
+    return {
+      ...file,
+      speed: this.speed.get(file.id) || 0,
+      queued: this.waiting.has(file.id) || this.autoImages.has(file.id)
     }
   }
   changed(): void {
@@ -192,16 +221,31 @@ export class LanNode extends EventEmitter {
   }
 
   private async tick(): Promise<void> {
-    if (this.stopping) return
-    // Bounded batches prevent a large saved peer list from creating socket bursts.
-    const peers = this.store.peers()
-    for (let index = 0; index < peers.length; index += 8) {
-      if (this.stopping) return
-      await Promise.allSettled(
-        peers.slice(index, index + 8).map((p) => this.connect(`${p.host}:${p.port}`, p.id))
-      )
+    // Unreachable peers take up to 8 s each; never let periodic rounds pile up.
+    if (this.stopping || this.ticking) return
+    this.ticking = true
+    try {
+      // Bounded batches prevent a large saved peer list from creating socket bursts.
+      const peers = this.store.peers()
+      for (let index = 0; index < peers.length; index += 8) {
+        if (this.stopping) return
+        await Promise.allSettled(
+          peers.slice(index, index + 8).map((p) => this.connect(`${p.host}:${p.port}`, p.id))
+        )
+      }
+    } finally {
+      this.ticking = false
     }
-    this.changed()
+    // Presence is time based; refresh the interface only when the online set changed.
+    const presence = this.store
+      .peers()
+      .filter((p) => p.online)
+      .map((p) => p.id)
+      .join()
+    if (presence !== this.presence) {
+      this.presence = presence
+      this.changed()
+    }
   }
 
   private request(
@@ -302,8 +346,7 @@ export class LanNode extends EventEmitter {
       const hello = helloSchema.parse(data)
       if (hello.profile.id !== peerId || peerId === this.profile.id)
         throw new Error('设备身份不匹配，或连接到了当前设备。')
-      this.store.upsertPeer(hello.profile, host, port)
-      this.changed()
+      if (this.store.upsertPeer(hello.profile, host, port)) this.changed()
       void this.flush(peerId)
       return peerId
     })()
@@ -351,9 +394,9 @@ export class LanNode extends EventEmitter {
         respond(response, 403, { error: '证书与设备身份不一致。' })
         return
       }
-      this.store.upsertPeer(hello.profile, host, hello.port)
+      const visible = this.store.upsertPeer(hello.profile, host, hello.port)
       respond(response, 200, { v: 1, profile: this.profile, port: this.port })
-      this.changed()
+      if (visible) this.changed()
       void this.flush(actor)
       return
     }
@@ -383,9 +426,9 @@ export class LanNode extends EventEmitter {
           this.emit('message', event.message)
           if (this.options.autoImages !== false)
             for (const file of event.message.attachments) {
-              if (IMAGE_TYPES.has(file.mime) && file.size <= 10 * 1024 * 1024) this.autoImages.add(file.id)
+              if (IMAGE_TYPES.has(file.mime) && file.size <= AUTO_IMAGE_BYTES) this.autoImages.add(file.id)
             }
-          this.pumpAutoImages()
+          this.pump()
         }
       }
       return
@@ -598,27 +641,67 @@ export class LanNode extends EventEmitter {
     void this.tick()
   }
 
-  async receiveFile(id: string): Promise<void> {
-    if (this.active.has(id)) return this.active.get(id)!.promise
-    if (this.active.size >= 3) throw new Error('同时最多接收 3 个文件，请等待或暂停一个传输。')
+  /**
+   * Starts receiving a file, or queues it while all receive slots are busy. Throws at
+   * once for unknown files; the promise settles when the download stops.
+   */
+  requestFile(id: string): Promise<void> {
+    const running = this.active.get(id)?.promise ?? this.waiting.get(id)?.promise
+    if (running) return running
+    if (this.stopping) throw new Error('应用正在退出。')
     const file = this.store.transfer(id)
     if (!file || file.direction !== 'receive') throw new Error('未找到待接收文件。')
-    if (file.state === 'complete') return
-    const controller = new AbortController()
-    const promise = this.download(file, controller.signal).finally(() => {
-      this.active.delete(id)
-      this.speed.delete(id)
-      this.pumpAutoImages()
+    if (file.state === 'complete') return Promise.resolve()
+    this.autoImages.delete(id)
+    if (this.active.size < MAX_ACTIVE_RECEIVES) return this.startDownload(file)
+    let resolve!: Waiting['resolve'], reject!: Waiting['reject']
+    const promise = new Promise<void>((done, fail) => {
+      resolve = done
+      reject = fail
     })
-    this.active.set(id, { controller, promise })
+    this.waiting.set(id, { promise, resolve, reject })
+    this.changed()
     return promise
   }
-  private pumpAutoImages(): void {
-    while (!this.stopping && this.autoImages.size && this.active.size < 3) {
-      const id = this.autoImages.values().next().value!
-      this.autoImages.delete(id)
-      void this.receiveFile(id).catch(() => {})
+  async receiveFile(id: string): Promise<void> {
+    return this.requestFile(id)
+  }
+  private startDownload(file: Transfer): Promise<void> {
+    const controller = new AbortController()
+    const promise = this.download(file, controller.signal).finally(() => {
+      this.active.delete(file.id)
+      this.speed.delete(file.id)
+      this.pump()
+    })
+    this.active.set(file.id, { controller, promise })
+    return promise
+  }
+  /** Fills free receive slots: explicit requests first, then automatic images. */
+  private pump(): void {
+    let started = false
+    while (!this.stopping && this.active.size < MAX_ACTIVE_RECEIVES) {
+      const next = this.waiting.entries().next()
+      if (!next.done) {
+        const [id, entry] = next.value
+        this.waiting.delete(id)
+        const file = this.store.transfer(id)
+        if (!file || file.state === 'complete' || file.state === 'cancelled') entry.resolve()
+        else {
+          this.startDownload(file).then(entry.resolve, entry.reject)
+          started = true
+        }
+        continue
+      }
+      const image = this.autoImages.values().next().value
+      if (!image) break
+      this.autoImages.delete(image)
+      const file = this.store.transfer(image)
+      if (file?.direction === 'receive' && file.state === 'offered') {
+        this.startDownload(file).catch(() => {})
+        started = true
+      }
     }
+    if (started) this.changed()
   }
   private async sendReceipt(file: Transfer, state: string, progress: number): Promise<void> {
     const peer = this.store.peer(file.senderId)
@@ -749,6 +832,13 @@ export class LanNode extends EventEmitter {
     }
   }
   async pauseFile(id: string): Promise<void> {
+    const waiting = this.waiting.get(id)
+    if (waiting || this.autoImages.has(id)) {
+      this.waiting.delete(id)
+      this.autoImages.delete(id)
+      waiting?.resolve()
+      this.changed()
+    }
     const active = this.active.get(id)
     if (active) {
       active.controller.abort()
@@ -770,6 +860,9 @@ export class LanNode extends EventEmitter {
     this.stopping = true
     clearInterval(this.timer)
     this.discovery?.stop()
+    for (const entry of this.waiting.values()) entry.resolve()
+    this.waiting.clear()
+    this.autoImages.clear()
     for (const job of this.active.values()) job.controller.abort()
     await Promise.allSettled([...this.active.values()].map((job) => job.promise))
     this.server?.closeAllConnections()

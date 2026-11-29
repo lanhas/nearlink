@@ -2,7 +2,7 @@ import { chromium, expect, type Browser } from '@playwright/test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createReadStream, closeSync, openSync } from 'node:fs'
-import { copyFile, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { createServer, get } from 'node:http'
 import { createServer as createNetServer } from 'node:net'
 import { join, resolve } from 'node:path'
@@ -10,12 +10,21 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { createUpdateManifest, writeSignedManifest } from './update-manifest'
 import { UPDATE_FILES } from '../src/main/updater/manifest'
 
-if (process.platform !== 'darwin' && process.platform !== 'win32')
-  throw new Error('Run on native macOS or Windows.')
-if (process.platform === 'win32' && !process.env.CI)
+const platform =
+  process.platform === 'darwin'
+    ? 'mac'
+    : process.platform === 'win32'
+      ? 'win'
+      : process.platform === 'linux'
+        ? 'linux'
+        : null
+if (!platform) throw new Error('Run on native macOS, Windows or Linux.')
+if (platform === 'win' && !process.env.CI)
   throw new Error('Windows installer integration test is restricted to disposable CI runners.')
+// Installing a .deb changes the system; that case runs only as root (containers, disposable VMs).
+const debCase = platform === 'linux' && process.getuid?.() === 0
 
-const mac = process.platform === 'darwin'
+const mac = platform === 'mac'
 const { version } = JSON.parse(await readFile('package.json', 'utf8')) as { version: string }
 const nextVersion = version.replace(/\d+$/, (value) => String(Number(value) + 1))
 const key =
@@ -34,7 +43,11 @@ if (!process.env.NEARLINK_UPDATE_FIXTURE)
     process.execPath,
     [
       'node_modules/electron-builder/out/cli/cli.js',
-      ...(mac ? ['--mac', 'zip', '--arm64'] : ['--win', 'nsis', 'portable', '--x64']),
+      ...(mac
+        ? ['--mac', 'zip', '--arm64']
+        : platform === 'linux'
+          ? ['--linux', 'AppImage', ...(debCase ? ['deb', '-c.deb.compression=gz'] : []), '--x64']
+          : ['--win', 'nsis', 'portable', '--x64']),
       '--publish',
       'never',
       '-c.compression=store',
@@ -44,7 +57,8 @@ if (!process.env.NEARLINK_UPDATE_FIXTURE)
     { stdio: 'inherit', env: { ...process.env, NEARLINK_UPDATE_PRIVATE_KEY: undefined } }
   )
 for (const [target, filename] of Object.entries(UPDATE_FILES)) {
-  if (target.startsWith(mac ? 'mac' : 'win')) await copyFile(join(fixture, filename), join(assets, filename))
+  if (target.startsWith(platform) && (target !== 'linux-x64-deb' || debCase))
+    await copyFile(join(fixture, filename), join(assets, filename))
   else await writeFile(join(assets, filename), 'Unused platform fixture')
 }
 
@@ -104,7 +118,10 @@ async function waitFor<T>(fn: () => Promise<T>, timeout = 90_000): Promise<T> {
   throw last || new Error('Update integration test timed out.')
 }
 
-async function runCase(mode: 'mac' | 'nsis' | 'portable', rollback = false): Promise<void> {
+async function runCase(
+  mode: 'mac' | 'nsis' | 'portable' | 'appimage' | 'deb',
+  rollback = false
+): Promise<void> {
   console.log(`Starting native update case: ${mode}${rollback ? ' rollback' : ''}`)
   const run = join(directory, `${mode}${rollback ? '-rollback' : ''} path with spaces's`)
   const data = join(run, 'desktop')
@@ -124,6 +141,20 @@ async function runCase(mode: 'mac' | 'nsis' | 'portable', rollback = false): Pro
     if (installation.error) throw installation.error
     assert.equal(installation.status, 0)
     executable = join(installed, 'Nearlink.exe')
+  } else if (mode === 'appimage') {
+    executable = join(run, 'Nearlink.AppImage')
+    await copyFile(resolve('release/Nearlink-linux-x86_64.AppImage'), executable)
+    await chmod(executable, 0o755)
+  } else if (mode === 'deb') {
+    execFileSync(
+      'apt-get',
+      ['install', '-y', '--reinstall', '--allow-downgrades', resolve('release/Nearlink-linux-amd64.deb')],
+      {
+        stdio: 'inherit',
+        env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' }
+      }
+    )
+    executable = '/opt/Nearlink/nearlink'
   } else {
     executable = join(run, 'Nearlink.exe')
     await copyFile(resolve('release/Nearlink-win-x64-portable.exe'), executable)
@@ -138,6 +169,11 @@ async function runCase(mode: 'mac' | 'nsis' | 'portable', rollback = false): Pro
     NEARLINK_UPDATE_TEST_DEBUG_PORT: String(port)
   }
   if (rollback) env.NEARLINK_UPDATE_TEST_FAIL_VERSION = nextVersion
+  // Runs the image without FUSE (not installed on CI runners); behavior is otherwise identical.
+  if (mode === 'appimage') env.APPIMAGE_EXTRACT_AND_RUN = '1'
+  // Chromium refuses to run as root with its sandbox; only root test environments get here,
+  // and relaunched versions inherit the variable.
+  if (process.getuid?.() === 0) env.ELECTRON_DISABLE_SANDBOX = '1'
   delete env.NEARLINK_UPDATE_PRIVATE_KEY
   delete env.ELECTRON_RUN_AS_NODE
   const fd = openSync(join(run, 'launch.log'), 'a')
@@ -163,7 +199,9 @@ async function runCase(mode: 'mac' | 'nsis' | 'portable', rollback = false): Pro
     await page.getByRole('button', { name: '检查更新', exact: true }).click()
     await expect(page.getByRole('button', { name: '下载更新', exact: true })).toBeVisible()
     await page.getByRole('button', { name: '下载更新', exact: true }).click()
-    await expect(page.getByRole('button', { name: '重启并更新', exact: true })).toBeVisible({
+    // A deb is installed with administrator approval instead of being swapped in place.
+    const install = mode === 'deb' ? '安装并重启' : '重启并更新'
+    await expect(page.getByRole('button', { name: install, exact: true })).toBeVisible({
       timeout: 60_000
     })
     await page.screenshot({ path: join(run, 'update-ready.png') })
@@ -172,11 +210,16 @@ async function runCase(mode: 'mac' | 'nsis' | 'portable', rollback = false): Pro
     console.log(
       `PASS: ${mode}${rollback ? ' rollback' : ''} downloaded and verified real v${nextVersion} package`
     )
-    await page.getByRole('button', { name: '重启并更新', exact: true }).click()
+    await page.getByRole('button', { name: install, exact: true }).click()
     const result = await waitFor(async (): Promise<{ status: string; pid?: number; error?: string }> => {
       if (!page.isClosed()) {
         const state = await page.evaluate(() => window.nearlink.updateState()).catch(() => null)
         if (state?.status === 'error') return { status: 'controller-error', error: state.error }
+      }
+      // The package manager replaces deb files in place and the app relaunches itself.
+      if (mode === 'deb') {
+        await readFile(join(jobDirectory, 'healthy.json'))
+        return { status: 'complete' }
       }
       return JSON.parse(await readFile(join(jobDirectory, 'result.json'), 'utf8')) as {
         status: string
@@ -207,7 +250,7 @@ async function runCase(mode: 'mac' | 'nsis' | 'portable', rollback = false): Pro
     assert.equal(after.version, rollback ? version : nextVersion)
     assert.equal(after.profile.id, before.profile.id)
     const notes = after.conversations.find((conversation) => conversation.kind === 'self')!
-    const messages = await page.evaluate((id) => window.nearlink.messages(id), notes.id)
+    const { messages } = await page.evaluate((id) => window.nearlink.history(id), notes.id)
     assert(
       messages.some((message) => message.text === note),
       'SQLite history survives update/restart'
@@ -254,6 +297,7 @@ async function runCase(mode: 'mac' | 'nsis' | 'portable', rollback = false): Pro
         timeout: 120_000
       })
     }
+    if (mode === 'deb') execFileSync('apt-get', ['remove', '-y', 'nearlink'], { stdio: 'ignore' })
     if (jobDirectory) console.log(`Update evidence: ${jobDirectory}`)
   }
 }
@@ -262,6 +306,11 @@ try {
   if (mac) {
     await runCase('mac')
     await runCase('mac', true)
+  } else if (platform === 'linux') {
+    await runCase('appimage')
+    await runCase('appimage', true)
+    if (debCase) await runCase('deb')
+    else console.log('SKIP: deb update case needs root (it installs a system package).')
   } else {
     // Run before installer cleanup, which can terminate matching test copies.
     await runCase('portable')

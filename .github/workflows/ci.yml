@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-latest, windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -19,11 +19,21 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+      # Ubuntu 24.04 restricts unprivileged user namespaces, which Chromium's sandbox needs
+      # when Electron runs from node_modules. Installed .deb packages ship an AppArmor profile.
+      - name: Allow the Chromium sandbox on the Linux runner
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - run: npm ci
       - run: npm run format:check
       - run: npm run build
       - run: npm test
-      - run: npm run smoke
+      - name: Electron UI test
+        if: runner.os != 'Linux'
+        run: npm run smoke
+      - name: Electron UI test (virtual display)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a -s "-screen 0 1600x1100x24" npm run smoke
       - uses: actions/upload-artifact@v7
         if: failure()
         with:

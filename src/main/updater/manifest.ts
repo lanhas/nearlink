@@ -3,10 +3,14 @@ import { z } from 'zod'
 
 export const RELEASE_BASE = 'https://github.com/lanhas/nearlink/releases'
 export const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+// Clients up to v0.1.2 parse manifests non-strictly and verify only their own entries,
+// so new targets can be added without breaking their updates.
 export const UPDATE_FILES = {
   'mac-arm64': 'Nearlink-mac-arm64.zip',
   'win-x64': 'Nearlink-win-x64-setup.exe',
-  'win-x64-portable': 'Nearlink-win-x64-portable.exe'
+  'win-x64-portable': 'Nearlink-win-x64-portable.exe',
+  'linux-x64-deb': 'Nearlink-linux-amd64.deb',
+  'linux-x64-appimage': 'Nearlink-linux-x86_64.AppImage'
 } as const
 export type UpdateTarget = keyof typeof UPDATE_FILES
 const artifact = z.object({
@@ -24,7 +28,10 @@ export const manifestSchema = z.object({
   artifacts: z.object({
     'mac-arm64': artifact,
     'win-x64': artifact,
-    'win-x64-portable': artifact
+    'win-x64-portable': artifact,
+    // Releases before 0.2.0 have no Linux packages; such a manifest stays valid elsewhere.
+    'linux-x64-deb': artifact.optional(),
+    'linux-x64-appimage': artifact.optional()
   })
 })
 export type UpdateManifest = z.infer<typeof manifestSchema>
@@ -54,7 +61,8 @@ export function verifiedManifest(
   }
   for (const target of Object.keys(UPDATE_FILES) as UpdateTarget[]) {
     const expected = `${releaseBase}/download/v${manifest.version}/${UPDATE_FILES[target]}`
-    if (manifest.artifacts[target].url !== expected) throw new Error('更新包地址不匹配，已停止更新。')
+    const entry = manifest.artifacts[target]
+    if (entry && entry.url !== expected) throw new Error('更新包地址不匹配，已停止更新。')
   }
   return manifest
 }

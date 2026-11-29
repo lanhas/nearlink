@@ -17,9 +17,13 @@ const env: Record<string, string> = Object.fromEntries(
 delete env.ELECTRON_RUN_AS_NODE
 env.NEARLINK_DATA_DIR = join(directory, 'desktop')
 env.NEARLINK_NO_DISCOVERY = '1'
+// NEARLINK_SMOKE_SCALE=2 captures documentation screenshots at Retina/HiDPI density.
+const scale = /^[1-3]$/.test(process.env.NEARLINK_SMOKE_SCALE || '')
+  ? [`--force-device-scale-factor=${process.env.NEARLINK_SMOKE_SCALE}`]
+  : []
 const application = await electron.launch({
   executablePath: packaged || require('electron'),
-  args: packaged ? [] : ['.'],
+  args: packaged ? scale : ['.', ...scale],
   cwd: process.cwd(),
   env,
   timeout: 30_000
@@ -132,11 +136,19 @@ try {
     ),
     '检查更新…'
   )
+  if (process.platform === 'linux') {
+    // Linux keeps the desktop's native title bar and window controls.
+    await expect(page.locator('.titlebar')).toHaveCount(0)
+    assert.equal(
+      await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isMenuBarAutoHide()),
+      true
+    )
+  } else await expect(page.locator('.titlebar')).toBeVisible()
   await page.screenshot({ path: join(directory, 'empty.png') })
 
   await page.getByRole('button', { name: '个人资料', exact: true }).click()
   await page.getByLabel('显示名称', { exact: true }).fill('小林')
-  await page.getByRole('textbox', { name: /设备名称/ }).fill('随行 MacBook')
+  await page.getByRole('textbox', { name: /设备名称/ }).fill('随身笔记本')
   await page.getByRole('button', { name: '保存资料', exact: true }).click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
   if (await page.getByRole('button', { name: '关闭提示', exact: true }).isVisible())
@@ -148,12 +160,19 @@ try {
   await page.getByRole('button', { name: '发送消息', exact: true }).click()
   await expect(page.locator('.message-text')).toContainText('只保存在本机')
   assert.equal(await page.evaluate(() => (window as unknown as { __xss?: number }).__xss), undefined)
-  console.log('PASS: profile editing, local note and literal untrusted text rendering')
+  await expect(page.locator('.conversation.selected .conversation-preview')).toContainText('只保存在本机')
+  await page
+    .getByRole('textbox', { name: '消息', exact: true })
+    .fill('文档见 https://example.com/docs?id=1。')
+  await page.keyboard.press('Enter')
+  await expect(page.locator('.message-text a')).toHaveAttribute('href', 'https://example.com/docs?id=1')
+  await expect(page.locator('.message-text a')).toHaveText('https://example.com/docs?id=1')
+  console.log('PASS: profile editing, local note, links and literal untrusted text rendering')
 
   const desktop = await page.evaluate(() => window.nearlink.snapshot())
   for (const [key, name, deviceName, color] of [
     ['windows', '书房工作站', '书房工作站', '#6c8d78'],
-    ['mini', 'Mac mini', 'Mac mini', '#6f86ad']
+    ['living', '客厅主机', '客厅主机', '#6f86ad']
   ]) {
     const client = await LanNode.create({
       dataDir: join(directory, key),
@@ -172,14 +191,14 @@ try {
   await page.getByRole('button', { name: '创建群聊', exact: true }).click()
   await page.getByLabel('群聊名称', { exact: true }).fill('我的设备')
   await page.locator('.group-choice').filter({ hasText: '书房工作站' }).getByRole('checkbox').check()
-  await page.locator('.group-choice').filter({ hasText: 'Mac mini' }).getByRole('checkbox').check()
+  await page.locator('.group-choice').filter({ hasText: '客厅主机' }).getByRole('checkbox').check()
   await page.getByRole('dialog').getByRole('button', { name: '创建群聊', exact: true }).click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
   const group = (await page.evaluate(() => window.nearlink.snapshot())).conversations.find(
     (c) => c.kind === 'group'
   )!
   await expect.poll(() => clients.every((c) => Boolean(c.store.conversation(group.id)))).toBe(true)
-  await clients[0].send(group.id, '文件整理好了，Mac 上直接接收就好。👋')
+  await clients[0].send(group.id, '文件整理好了，在笔记本上直接接收就好。👋')
   await expect(page.locator('.message-text').filter({ hasText: '文件整理好了' })).toBeVisible()
   console.log('PASS: real group creation and TLS fan-out across three independent profiles')
 
@@ -217,7 +236,12 @@ try {
   console.log('PASS: file receive controls, verified completion and outgoing text')
 
   await mkdir('docs/assets', { recursive: true })
+  const settle = async () => {
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+    await page.mouse.move(2, 600)
+  }
   await page.evaluate(() => document.fonts.ready)
+  await settle()
   await page.screenshot({ path: join(directory, 'chat.png') })
   if (!packaged) await page.screenshot({ path: 'docs/assets/chat.png' })
   await page.getByRole('button', { name: '搜索', exact: true }).click()
@@ -228,17 +252,48 @@ try {
   await page.getByRole('button', { name: '回到最新消息', exact: true }).click()
   console.log('PASS: SQLite global search and jumping to matching history')
 
+  // Documentation screenshots only: containers and CI runners often have no LAN interface,
+  // so show the address a home network would. Packaged runs and real networks are unaffected.
+  if (!packaged && !(await page.evaluate(() => window.nearlink.snapshot())).addresses.length) {
+    await application.evaluate(() => {
+      const os = process.getBuiltinModule('node:os') as typeof import('node:os')
+      const builtin = process.getBuiltinModule('node:module') as typeof import('node:module')
+      const original = os.networkInterfaces
+      const lan = { address: '192.168.1.23', netmask: '255.255.255.0', family: 'IPv4' as const }
+      os.networkInterfaces = () => ({
+        ...original(),
+        eth0: [{ ...lan, mac: '02:00:00:00:00:01', internal: false, cidr: '192.168.1.23/24' }]
+      })
+      builtin.syncBuiltinESMExports()
+    })
+    await page.evaluate(() => window.nearlink.setPreferences({ notifications: true }))
+  }
   await page.getByRole('button', { name: '设备', exact: true }).click()
   await expect(page.locator('.device-card')).toHaveCount(2)
+  await settle()
   if (!packaged) await page.screenshot({ path: 'docs/assets/devices.png' })
   await page.getByRole('button', { name: '传输', exact: true }).click()
   await expect(page.locator('.transfer-list-item')).toHaveCount(2)
   await page.getByRole('button', { name: '会话', exact: true }).click()
-  await page.getByRole('button', { name: '切换外观', exact: true }).click()
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByRole('radio', { name: '深色', exact: true }).click()
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+  await page.getByRole('switch', { name: '新消息通知', exact: true }).click()
+  await expect
+    .poll(async () => (await page.evaluate(() => window.nearlink.snapshot())).preferences)
+    .toMatchObject({ appearance: 'dark', notifications: false })
+  await page.getByRole('switch', { name: '新消息通知', exact: true }).click()
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await settle()
   if (!packaged) await page.screenshot({ path: 'docs/assets/dark.png' })
-  await page.getByRole('button', { name: '切换外观', exact: true }).click()
-  console.log('PASS: device inventory, transfer history and dark appearance')
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByRole('radio', { name: '跟随系统', exact: true }).click()
+  await expect
+    .poll(async () => (await page.evaluate(() => window.nearlink.snapshot())).preferences)
+    .toMatchObject({ appearance: 'system', notifications: true })
+  await page.keyboard.press('Escape')
+  console.log('PASS: device inventory, transfer history, persisted appearance and notification settings')
 
   const note = join(directory, '附件测试.md')
   await writeFile(note, '# Nearlink\nA real file selected through the native dialog adapter.\n')
