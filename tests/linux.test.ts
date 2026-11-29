@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto'
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -238,14 +239,22 @@ test('autostart entries quote executables per the Desktop Entry spec', async () 
 })
 
 test('update helpers drop inherited descriptors in bash and stay safe in plain sh', { skip: !posix }, () => {
-  const probe = `exec 7>/dev/null; exec 3>/dev/null\n${closeInherited}ls /proc/$$/fd 2>/dev/null || ls /dev/fd`
-  const open = (shell: string) =>
-    execFileSync(shell, ['-c', probe], { encoding: 'utf8' }).split(/\s+/).filter(Boolean).map(Number)
-  if (available('bash'))
-    assert.ok(
-      open('bash').every((fd) => fd <= 3),
-      'bash closes descriptors above stderr'
-    )
-  // dash cannot address descriptors above 9 and must neither abort nor try.
-  assert.ok(open('sh').includes(7))
+  // Probe known descriptors directly: listing /dev/fd also shows the lister's own ones (macOS).
+  const run = (shell: string, opened: number[]) =>
+    execFileSync(
+      shell,
+      [
+        '-c',
+        `${opened.map((fd) => `exec ${fd}>/dev/null`).join('; ')}\n${closeInherited}` +
+          `for fd in ${opened.join(' ')}; do if { : >&$fd; } 2>/dev/null; then echo open:$fd; fi; done; echo done`
+      ],
+      { encoding: 'utf8' }
+    ).trim()
+  // The helpers run /bin/bash where present (bash 3.2 on macOS), so test that shell.
+  const bash = existsSync('/bin/bash') ? '/bin/bash' : available('bash') ? 'bash' : ''
+  if (bash) assert.equal(run(bash, [7, 12]), 'done', 'bash closes inherited descriptors, also above 9')
+  // Where sh is dash (Debian, Ubuntu) it cannot address descriptors above 9, so the cleanup
+  // is skipped rather than aborting the script. On macOS sh is bash and cleans up too.
+  const shIsBash = execFileSync('sh', ['-c', 'echo "${BASH_VERSION:-}"'], { encoding: 'utf8' }).trim() !== ''
+  assert.equal(run('sh', [7]), shIsBash ? 'done' : 'open:7\ndone')
 })
