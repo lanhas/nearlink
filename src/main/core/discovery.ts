@@ -1,8 +1,10 @@
 import dgram, { type Socket } from 'node:dgram'
 import { networkInterfaces } from 'node:os'
 import { z } from 'zod'
+import { DISCOVERY_PORT } from '../../shared/types'
 
-export const DISCOVERY_PORT = 45875
+export { DISCOVERY_PORT }
+
 export const MULTICAST_ADDRESS = '239.255.43.21'
 const packetSchema = z.object({
   app: z.literal('nearlink'),
@@ -11,13 +13,15 @@ const packetSchema = z.object({
   port: z.number().int().min(1).max(65535)
 })
 
-export function localAddresses(): string[] {
-  return Object.values(networkInterfaces()).flatMap((list) =>
-    (list || [])
-      .filter((i) => i.family === 'IPv4' && !i.internal && isLanAddress(i.address))
-      .map((i) => i.address)
-  )
-}
+// Host-only bridges of containers and virtual machines. Their private addresses are
+// unreachable for other physical devices, so they are neither shown nor announced on.
+const VIRTUAL_INTERFACES = [
+  /^(docker\d+|br-[0-9a-f]{12}|veth|virbr\d+|vmnet\d+|vboxnet\d+|lxcbr\d+|lxdbr\d+|podman\d+|cni|flannel\.|cali|weave|kube-bridge)/i,
+  /^vEthernet \((WSL|Default Switch)/i,
+  /^(VMware Network Adapter|VirtualBox Host-Only)/i
+]
+export const isVirtualInterface = (name: string): boolean => VIRTUAL_INTERFACES.some((p) => p.test(name))
+
 export function isLanAddress(host: string): boolean {
   const n = host.split('.').map(Number)
   return (
@@ -30,16 +34,22 @@ export function isLanAddress(host: string): boolean {
       (n[0] === 169 && n[1] === 254))
   )
 }
-function broadcasts(): string[] {
-  return Object.values(networkInterfaces()).flatMap((list) =>
-    (list || [])
-      .filter((i) => i.family === 'IPv4' && !i.internal && isLanAddress(i.address))
-      .map((i) => {
-        const ip = i.address.split('.').map(Number),
-          mask = i.netmask.split('.').map(Number)
-        return ip.map((n, idx) => n | (~mask[idx] & 255)).join('.')
-      })
+function lanInterfaces(): { address: string; netmask: string }[] {
+  return Object.entries(networkInterfaces()).flatMap(([name, list]) =>
+    isVirtualInterface(name)
+      ? []
+      : (list || []).filter((i) => i.family === 'IPv4' && !i.internal && isLanAddress(i.address))
   )
+}
+export function localAddresses(): string[] {
+  return [...new Set(lanInterfaces().map((i) => i.address))]
+}
+function broadcasts(): string[] {
+  return lanInterfaces().map((i) => {
+    const ip = i.address.split('.').map(Number),
+      mask = i.netmask.split('.').map(Number)
+    return ip.map((n, index) => n | (~mask[index] & 255)).join('.')
+  })
 }
 
 export class Discovery {

@@ -5,7 +5,7 @@ import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import type { UpdateState } from '../../shared/types'
+import type { UpdateInstallMode, UpdateState } from '../../shared/types'
 import {
   newerVersion,
   RELEASE_BASE,
@@ -36,6 +36,10 @@ interface Options {
   quit: () => void
 }
 
+export function installMode(target: UpdateTarget | null): UpdateInstallMode {
+  return !target ? 'manual' : target === 'linux-x64-deb' ? 'package' : 'replace'
+}
+
 export async function verifyDownload(path: string, expected: UpdateArtifact): Promise<void> {
   if ((await stat(path)).size !== expected.size) throw new Error('更新包大小不匹配，请重新下载。')
   const hash = createHash('sha256')
@@ -57,7 +61,8 @@ export class UpdateController extends EventEmitter {
       status: 'idle',
       currentVersion: options.currentVersion,
       progress: 0,
-      downloaded: false
+      downloaded: false,
+      installMode: installMode(options.target)
     }
   }
   snapshot(): UpdateState {
@@ -94,6 +99,7 @@ export class UpdateController extends EventEmitter {
       }
       const target = this.options.target
       const artifact = manifest.artifacts[target]
+      if (!artifact) throw new Error('Invalid cache.')
       const path = join(directory, UPDATE_FILES[target])
       await verifyDownload(path, artifact)
       this.manifest = manifest
@@ -119,7 +125,6 @@ export class UpdateController extends EventEmitter {
   }
   check(): Promise<void> {
     return this.run(async () => {
-      if (!this.options.target) throw new Error('请在已安装的 macOS M 系列或 Windows x64 版本中检查更新。')
       this.manifest = undefined
       this.set({ status: 'checking', error: undefined, latestVersion: undefined, progress: 0 })
       const base = this.options.releaseBase || RELEASE_BASE
@@ -151,8 +156,19 @@ export class UpdateController extends EventEmitter {
         get('update.json.sig', 64)
       ])
       const manifest = verifiedManifest(bytes, signature, this.options.publicKey, base)
+      const artifact = this.options.target ? manifest.artifacts[this.options.target] : undefined
+      if (!artifact) {
+        // Installations that cannot replace themselves, or a release without a package
+        // for this platform, still learn about the new version and link to the release.
+        const newer = newerVersion(manifest.version, this.options.currentVersion)
+        this.set({
+          status: newer ? 'available' : 'latest',
+          latestVersion: newer ? manifest.version : this.options.currentVersion,
+          installMode: 'manual'
+        })
+        return
+      }
       const cached = this.downloaded
-      const artifact = manifest.artifacts[this.options.target]
       if (
         cached &&
         (cached.version !== manifest.version ||
@@ -170,16 +186,23 @@ export class UpdateController extends EventEmitter {
       this.manifest = manifest
       this.signedBytes = bytes
       this.signature = signature
-      this.set({ status: this.downloaded ? 'ready' : 'available', latestVersion: manifest.version })
+      this.set({
+        status: this.downloaded ? 'ready' : 'available',
+        latestVersion: manifest.version,
+        installMode: installMode(this.options.target)
+      })
     })
   }
   download(): Promise<void> {
     return this.run(async () => {
       if (this.downloaded) return this.set({ status: 'ready', error: undefined })
-      if (!this.manifest || !this.options.target) throw new Error('请先检查更新。')
+      if (!this.options.target || this.state.installMode === 'manual')
+        throw new Error('此安装方式不支持应用内更新，请从发布页下载新版本。')
+      if (!this.manifest) throw new Error('请先检查更新。')
       const manifest = this.manifest
       const target = this.options.target
       const artifact = manifest.artifacts[target]
+      if (!artifact) throw new Error('新版本没有适用于此平台的安装包。')
       const id = randomUUID()
       const directory = join(this.options.directory, id)
       await mkdir(directory, { recursive: true, mode: 0o700 })

@@ -22,6 +22,9 @@ jobs:
           - os: windows-latest
             platform: win
             args: --win --x64
+          - os: ubuntu-latest
+            platform: linux
+            args: --linux --x64
     runs-on: ${{ matrix.os }}
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
@@ -35,11 +38,21 @@ jobs:
         shell: bash
         run: |
           node --input-type=module -e "import p from './package.json' with {type:'json'}; if (process.env.GITHUB_REF_TYPE==='tag' && process.env.GITHUB_REF_NAME!=='v'+p.version) process.exit(1)"
+      # Ubuntu 24.04 restricts unprivileged user namespaces, which Chromium's sandbox needs
+      # outside an installed package (node_modules, AppImage). The .deb ships an AppArmor profile.
+      - name: Allow the Chromium sandbox on the Linux runner
+        if: matrix.platform == 'linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - run: npm ci
       - run: npm run format:check
       - run: npm run build
       - run: npm test
-      - run: npm run smoke
+      - name: Electron UI test
+        if: matrix.platform != 'linux'
+        run: npm run smoke
+      - name: Electron UI test (virtual display)
+        if: matrix.platform == 'linux'
+        run: xvfb-run -a -s "-screen 0 1600x1100x24" npm run smoke
       - name: Package desktop application
         run: npx electron-builder ${{ matrix.args }} --publish never
       - name: Test packaged macOS application
@@ -52,11 +65,26 @@ jobs:
         run: |
           $env:NEARLINK_EXECUTABLE = (Resolve-Path 'release/win-unpacked/Nearlink.exe').Path
           npm run smoke
+      - name: Install and test the Linux package
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get install -y ./release/Nearlink-linux-amd64.deb
+          test "$(stat -c %a /opt/Nearlink/nearlink)" = 755
+          NEARLINK_EXECUTABLE=/opt/Nearlink/nearlink xvfb-run -a -s "-screen 0 1600x1100x24" npm run smoke
       - name: Test real application update and restart
+        if: matrix.platform != 'linux'
         timeout-minutes: 12
         env:
           NEARLINK_UPDATE_PRIVATE_KEY: ${{ secrets.NEARLINK_UPDATE_PRIVATE_KEY }}
         run: npm run smoke:update
+      # AppImage update and rollback; the deb case installs a system package and runs only as root.
+      - name: Test real application update and restart (Linux)
+        if: matrix.platform == 'linux'
+        timeout-minutes: 15
+        env:
+          NEARLINK_UPDATE_PRIVATE_KEY: ${{ secrets.NEARLINK_UPDATE_PRIVATE_KEY }}
+        run: xvfb-run -a -s "-screen 0 1600x1100x24" npm run smoke:update
       - uses: actions/upload-artifact@v7
         with:
           name: nearlink-${{ matrix.platform }}
@@ -64,6 +92,8 @@ jobs:
             release/*.dmg
             release/*.zip
             release/*.exe
+            release/*.deb
+            release/*.AppImage
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v7
@@ -80,6 +110,7 @@ jobs:
             .smoke/**/helper-ready
             .smoke/**/updates/**/*.json
             .smoke/**/relaunch.log
+            .smoke/**/install.log
             .smoke/**/launch.log
             .smoke/**/update-ready.png
             .smoke/**/update-failed.png
@@ -110,7 +141,7 @@ jobs:
       - name: Create checksums
         working-directory: dist
         run: sha256sum Nearlink-* update.json update.json.sig > SHA256SUMS.txt
-      - name: Publish release with both platforms
+      - name: Publish release with all platforms
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash

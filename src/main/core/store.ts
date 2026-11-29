@@ -1,16 +1,19 @@
-import { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
-import type {
-  Attachment,
-  Conversation,
-  ConversationInfo,
-  Message,
-  Peer,
-  Profile,
-  SearchResult,
-  Transfer
+import {
+  IMAGE_TYPES,
+  type Attachment,
+  type Conversation,
+  type ConversationInfo,
+  type Message,
+  type Peer,
+  type Profile,
+  type Receipt,
+  type SearchResult,
+  type Transfer,
+  type TransferStats
 } from '../../shared/types'
 import type { WireEvent, WireMessage } from '../../shared/validation'
 
@@ -20,17 +23,33 @@ export interface Delivery {
   peerId: string
   event: WireEvent
 }
+/** A peer stays online while its hellos keep arriving; the node re-checks every 5 seconds. */
+export const ONLINE_WINDOW = 16_000
+const SCHEMA_VERSION = 2
+
 export const directId = (a: string, b: string): string =>
   `dm:${createHash('sha256').update([a, b].sort().join(':')).digest('hex')}`
 
+/** Short preview text for a message without text, e.g. in the conversation list. */
+export function attachmentSummary(attachments: Pick<Attachment, 'name' | 'mime'>[]): string {
+  if (!attachments.length) return ''
+  const images = attachments.every((a) => IMAGE_TYPES.has(a.mime))
+  const first = images ? '[图片]' : `[文件] ${attachments[0].name}`
+  return attachments.length > 1 ? `${first} 等 ${attachments.length} 个` : first
+}
+
 export class Store {
   readonly db: DatabaseSync
+  private readonly statements = new Map<string, StatementSync>()
+  private cachedProfile?: Profile
+
   constructor(
     readonly dataDir: string,
     initial: Profile
   ) {
     mkdirSync(dataDir, { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(join(dataDir, 'nearlink.sqlite'))
+    // Every statement is idempotent, so an older release can still open this database.
     this.db.exec(`
       PRAGMA journal_mode=WAL;
       PRAGMA foreign_keys=ON;
@@ -42,13 +61,15 @@ export class Store {
       CREATE INDEX IF NOT EXISTS messages_conversation ON messages(conversation_id, seq DESC);
       CREATE TABLE IF NOT EXISTS deliveries (event_id TEXT NOT NULL, message_id TEXT, peer_id TEXT NOT NULL, payload TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(event_id, peer_id));
       CREATE INDEX IF NOT EXISTS deliveries_pending ON deliveries(peer_id, done);
+      CREATE INDEX IF NOT EXISTS deliveries_message ON deliveries(message_id, done);
       CREATE TABLE IF NOT EXISTS inbox (id TEXT PRIMARY KEY, digest TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS transfers (id TEXT PRIMARY KEY, metadata TEXT NOT NULL, message_id TEXT NOT NULL REFERENCES messages(id), sender_id TEXT NOT NULL, direction TEXT NOT NULL, state TEXT NOT NULL, progress INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', local_path TEXT NOT NULL DEFAULT '', source_path TEXT NOT NULL DEFAULT '');
+      CREATE INDEX IF NOT EXISTS transfers_message ON transfers(message_id);
       CREATE TABLE IF NOT EXISTS receipts (file_id TEXT NOT NULL, peer_id TEXT NOT NULL, state TEXT NOT NULL, progress INTEGER NOT NULL, PRIMARY KEY(file_id,peer_id));
-      PRAGMA user_version=1;
+      PRAGMA user_version=${SCHEMA_VERSION};
       UPDATE transfers SET state='paused', error='上次传输尚未完成，点击继续接收。' WHERE state='transferring';
     `)
-    if (!this.db.prepare('SELECT key FROM meta WHERE key=?').get('profile')) this.setProfile(initial)
+    if (!this.sql('SELECT key FROM meta WHERE key=?').get('profile')) this.setProfile(initial)
     if (this.profile.id !== initial.id) throw new Error('数据库和设备身份不匹配。请恢复完整的数据目录。')
     this.addConversation({
       id: `self:${initial.id}`,
@@ -60,57 +81,91 @@ export class Store {
     })
   }
 
-  get profile(): Profile {
-    return JSON.parse(
-      (this.db.prepare('SELECT value FROM meta WHERE key=?').get('profile') as Row).value as string
-    )
-  }
-  setProfile(profile: Profile): void {
-    this.db.prepare('INSERT OR REPLACE INTO meta VALUES (?,?)').run('profile', JSON.stringify(profile))
+  /** Prepared statements are compiled once and reused; these run on every request. */
+  private sql(query: string): StatementSync {
+    let statement = this.statements.get(query)
+    if (!statement) this.statements.set(query, (statement = this.db.prepare(query)))
+    return statement
   }
 
-  upsertPeer(profile: Profile, host: string, port: number): void {
-    this.db
-      .prepare(
-        `INSERT INTO peers VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET profile=excluded.profile,host=excluded.host,port=excluded.port,last_seen=excluded.last_seen`
-      )
-      .run(profile.id, JSON.stringify(profile), host, port, Date.now())
+  get profile(): Profile {
+    this.cachedProfile ??= JSON.parse(
+      (this.sql('SELECT value FROM meta WHERE key=?').get('profile') as Row).value as string
+    ) as Profile
+    return this.cachedProfile
+  }
+  setProfile(profile: Profile): void {
+    this.sql('INSERT OR REPLACE INTO meta VALUES (?,?)').run('profile', JSON.stringify(profile))
+    this.cachedProfile = profile
+  }
+
+  setting(key: string): string | undefined {
+    const row = this.sql('SELECT value FROM meta WHERE key=?').get(`setting:${key}`) as Row | undefined
+    return row ? String(row.value) : undefined
+  }
+  setSetting(key: string, value: string): void {
+    this.sql('INSERT OR REPLACE INTO meta VALUES (?,?)').run(`setting:${key}`, value)
+  }
+
+  /** Records a successful hello. Returns whether anything visible in the interface changed. */
+  upsertPeer(profile: Profile, host: string, port: number): boolean {
+    const previous = this.sql('SELECT * FROM peers WHERE id=?').get(profile.id) as Row | undefined
+    const json = JSON.stringify(profile)
+    const now = Date.now()
+    this.sql(
+      `INSERT INTO peers VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET profile=excluded.profile,host=excluded.host,port=excluded.port,last_seen=excluded.last_seen`
+    ).run(profile.id, json, host, port, now)
+    return (
+      !previous ||
+      previous.profile !== json ||
+      previous.host !== host ||
+      Number(previous.port) !== port ||
+      now - Number(previous.last_seen) >= ONLINE_WINDOW
+    )
+  }
+  private mapPeer(row: Row, now: number): Peer {
+    return {
+      ...(JSON.parse(row.profile as string) as Profile),
+      host: row.host as string,
+      port: Number(row.port),
+      lastSeen: Number(row.last_seen),
+      online: now - Number(row.last_seen) < ONLINE_WINDOW
+    }
   }
   peers(): Peer[] {
-    return (this.db.prepare('SELECT * FROM peers ORDER BY last_seen DESC').all() as Row[]).map((row) => ({
-      ...JSON.parse(row.profile as string),
-      host: row.host as string,
-      port: row.port as number,
-      lastSeen: row.last_seen as number,
-      online: Date.now() - Number(row.last_seen) < 16_000
-    }))
+    const now = Date.now()
+    return (this.sql('SELECT * FROM peers ORDER BY last_seen DESC').all() as Row[]).map((row) =>
+      this.mapPeer(row, now)
+    )
   }
   peer(id: string): Peer | undefined {
-    return this.peers().find((p) => p.id === id)
+    const row = this.sql('SELECT * FROM peers WHERE id=?').get(id) as Row | undefined
+    return row ? this.mapPeer(row, Date.now()) : undefined
   }
   offline(id: string): void {
-    this.db.prepare('UPDATE peers SET last_seen=MIN(last_seen,?) WHERE id=?').run(Date.now() - 17_000, id)
+    this.sql('UPDATE peers SET last_seen=MIN(last_seen,?) WHERE id=?').run(
+      Date.now() - ONLINE_WINDOW - 1000,
+      id
+    )
   }
   offlineAll(): void {
-    this.db.prepare('UPDATE peers SET last_seen=MIN(last_seen,?)').run(Date.now() - 17_000)
+    this.sql('UPDATE peers SET last_seen=MIN(last_seen,?)').run(Date.now() - ONLINE_WINDOW - 1000)
   }
 
   addConversation(info: ConversationInfo): void {
-    this.db
-      .prepare(
-        'INSERT OR IGNORE INTO conversations(id,kind,title,members,created_by,created_at) VALUES (?,?,?,?,?,?)'
-      )
-      .run(
-        info.id,
-        info.kind,
-        info.title,
-        JSON.stringify([...info.members].sort()),
-        info.createdBy,
-        info.createdAt
-      )
+    this.sql(
+      'INSERT OR IGNORE INTO conversations(id,kind,title,members,created_by,created_at) VALUES (?,?,?,?,?,?)'
+    ).run(
+      info.id,
+      info.kind,
+      info.title,
+      JSON.stringify([...info.members].sort()),
+      info.createdBy,
+      info.createdAt
+    )
   }
   conversation(id: string): ConversationInfo | undefined {
-    const row = this.db.prepare('SELECT * FROM conversations WHERE id=?').get(id) as Row | undefined
+    const row = this.sql('SELECT * FROM conversations WHERE id=?').get(id) as Row | undefined
     return row
       ? {
           id: row.id as string,
@@ -118,49 +173,57 @@ export class Store {
           title: row.title as string,
           members: JSON.parse(row.members as string),
           createdBy: row.created_by as string,
-          createdAt: row.created_at as number
+          createdAt: Number(row.created_at)
         }
       : undefined
   }
   conversations(): Conversation[] {
-    const rows = this.db
-      .prepare(
-        `SELECT c.*,
-      (SELECT count(*) FROM messages m WHERE m.conversation_id=c.id AND m.seq>c.read_seq AND m.sender_id!=?) AS unread,
-      (SELECT text FROM messages m WHERE m.conversation_id=c.id ORDER BY seq DESC LIMIT 1) AS last_text,
-      (SELECT attachments FROM messages m WHERE m.conversation_id=c.id ORDER BY seq DESC LIMIT 1) AS last_attachments,
-      COALESCE((SELECT created_at FROM messages m WHERE m.conversation_id=c.id ORDER BY seq DESC LIMIT 1),c.created_at) AS updated_at
-      FROM conversations c ORDER BY updated_at DESC`
-      )
-      .all(this.profile.id) as Row[]
-    const peers = this.peers()
-    return rows.map((r) => ({
-      id: r.id as string,
-      kind: r.kind as Conversation['kind'],
-      title:
-        r.kind === 'direct'
-          ? peers.find((p) => JSON.parse(r.members as string).includes(p.id))?.name || (r.title as string)
-          : (r.title as string),
-      members: JSON.parse(r.members as string),
-      createdBy: r.created_by as string,
-      createdAt: r.created_at as number,
-      unread: r.unread as number,
-      lastText:
-        (r.last_text as string) ||
-        (r.last_attachments && JSON.parse(r.last_attachments as string).length
-          ? '[文件] ' + JSON.parse(r.last_attachments as string)[0].name
-          : ''),
-      updatedAt: r.updated_at as number
-    }))
+    const self = this.profile.id
+    const names = new Map(this.peers().map((p) => [p.id, p.name]))
+    const rows = this.sql(
+      `SELECT c.*,
+        (SELECT count(*) FROM messages u WHERE u.conversation_id=c.id AND u.seq>c.read_seq AND u.sender_id!=?) AS unread,
+        l.text AS last_text, l.attachments AS last_attachments, l.sender_id AS last_sender,
+        COALESCE(l.created_at, c.created_at) AS updated_at
+      FROM conversations c
+      LEFT JOIN messages l ON l.seq=(SELECT max(seq) FROM messages WHERE conversation_id=c.id)
+      ORDER BY updated_at DESC`
+    ).all(self) as Row[]
+    return rows.map((r) => {
+      const members = JSON.parse(r.members as string) as string[]
+      const other = r.kind === 'direct' ? members.find((id) => id !== self) : undefined
+      return {
+        id: r.id as string,
+        kind: r.kind as Conversation['kind'],
+        title: (other && names.get(other)) || (r.title as string),
+        members,
+        createdBy: r.created_by as string,
+        createdAt: Number(r.created_at),
+        unread: Number(r.unread),
+        lastText:
+          (r.last_text as string | null) ||
+          (r.last_attachments ? attachmentSummary(JSON.parse(r.last_attachments as string)) : ''),
+        lastSenderId: (r.last_sender as string | null) || '',
+        updatedAt: Number(r.updated_at)
+      }
+    })
+  }
+  /** Unread messages across all conversations, for tray and dock badges. */
+  unreadTotal(): number {
+    return Number(
+      (
+        this.sql(
+          'SELECT count(*) AS n FROM conversations c JOIN messages m ON m.conversation_id=c.id AND m.seq>c.read_seq WHERE m.sender_id!=?'
+        ).get(this.profile.id) as Row
+      ).n
+    )
   }
   read(id: string): boolean {
     return (
       Number(
-        this.db
-          .prepare(
-            'UPDATE conversations SET read_seq=COALESCE((SELECT max(seq) FROM messages WHERE conversation_id=?),0) WHERE id=? AND read_seq<COALESCE((SELECT max(seq) FROM messages WHERE conversation_id=?),0)'
-          )
-          .run(id, id, id).changes
+        this.sql(
+          'UPDATE conversations SET read_seq=COALESCE((SELECT max(seq) FROM messages WHERE conversation_id=?),0) WHERE id=? AND read_seq<COALESCE((SELECT max(seq) FROM messages WHERE conversation_id=?),0)'
+        ).run(id, id, id).changes
       ) > 0
     )
   }
@@ -184,15 +247,17 @@ export class Store {
   private readonly messageSelect = `SELECT m.*,(SELECT count(*) FROM deliveries d WHERE d.message_id=m.id) AS recipients,(SELECT count(*) FROM deliveries d WHERE d.message_id=m.id AND d.done=1) AS delivered FROM messages m`
   messages(id: string, before = Number.MAX_SAFE_INTEGER, limit = 100): Message[] {
     return (
-      this.db
-        .prepare(`${this.messageSelect} WHERE conversation_id=? AND seq<? ORDER BY seq DESC LIMIT ?`)
-        .all(id, before, limit) as Row[]
+      this.sql(`${this.messageSelect} WHERE conversation_id=? AND seq<? ORDER BY seq DESC LIMIT ?`).all(
+        id,
+        before,
+        limit
+      ) as Row[]
     )
       .reverse()
       .map((r) => this.mapMessage(r))
   }
   message(id: string): Message | undefined {
-    const row = this.db.prepare(`${this.messageSelect} WHERE m.id=?`).get(id) as Row | undefined
+    const row = this.sql(`${this.messageSelect} WHERE m.id=?`).get(id) as Row | undefined
     return row ? this.mapMessage(row) : undefined
   }
   search(query: string): SearchResult[] {
@@ -200,41 +265,38 @@ export class Store {
     if (!q) return []
     const titles = new Map(this.conversations().map((c) => [c.id, c.title]))
     return (
-      this.db
-        .prepare(
-          `${this.messageSelect} WHERE instr(lower(m.text),?)>0 OR instr(lower(m.attachments),?)>0 ORDER BY seq DESC LIMIT 60`
-        )
-        .all(q, q) as Row[]
+      this.sql(
+        `${this.messageSelect} WHERE instr(lower(m.text),?)>0 OR instr(lower(m.attachments),?)>0 ORDER BY seq DESC LIMIT 60`
+      ).all(q, q) as Row[]
     ).map((r) => ({
       ...this.mapMessage(r),
       conversationTitle: titles.get(r.conversation_id as string) || '会话'
     }))
   }
   private insertMessage(message: WireMessage): void {
-    this.db
-      .prepare(
-        'INSERT INTO messages(id,conversation_id,sender_id,text,attachments,created_at) VALUES (?,?,?,?,?,?)'
-      )
-      .run(
-        message.id,
-        message.conversationId,
-        message.senderId,
-        message.text,
-        JSON.stringify(message.attachments),
-        message.createdAt
-      )
+    this.sql(
+      'INSERT INTO messages(id,conversation_id,sender_id,text,attachments,created_at) VALUES (?,?,?,?,?,?)'
+    ).run(
+      message.id,
+      message.conversationId,
+      message.senderId,
+      message.text,
+      JSON.stringify(message.attachments),
+      message.createdAt
+    )
   }
   private queue(event: WireEvent, peers: string[]): void {
-    const payload = {
+    const payload = JSON.stringify({
       ...event,
       contacts: this.peers()
         .filter((p) => event.conversation.members.includes(p.id))
         .map((p) => ({ id: p.id, host: p.host, port: p.port }))
-    }
+    })
+    const insert = this.sql(
+      'INSERT OR IGNORE INTO deliveries(event_id,message_id,peer_id,payload) VALUES (?,?,?,?)'
+    )
     for (const peer of peers)
-      this.db
-        .prepare('INSERT OR IGNORE INTO deliveries(event_id,message_id,peer_id,payload) VALUES (?,?,?,?)')
-        .run(event.id, event.type === 'message' ? event.message.id : null, peer, JSON.stringify(payload))
+      insert.run(event.id, event.type === 'message' ? event.message.id : null, peer, payload)
   }
   queueConversation(conversation: ConversationInfo): void {
     if (conversation.kind !== 'group') return
@@ -249,21 +311,20 @@ export class Store {
   saveOutgoing(conversation: ConversationInfo, message: WireMessage, paths: Map<string, string>): void {
     this.transaction(() => {
       this.insertMessage(message)
+      const insert = this.sql(
+        `INSERT INTO transfers(id,metadata,message_id,sender_id,direction,state,progress,source_path) VALUES (?,?,?,?,?,?,?,?)`
+      )
       for (const file of message.attachments)
-        this.db
-          .prepare(
-            `INSERT INTO transfers(id,metadata,message_id,sender_id,direction,state,progress,source_path) VALUES (?,?,?,?,?,?,?,?)`
-          )
-          .run(
-            file.id,
-            JSON.stringify(file),
-            message.id,
-            message.senderId,
-            'send',
-            'complete',
-            file.size,
-            paths.get(file.id) || ''
-          )
+        insert.run(
+          file.id,
+          JSON.stringify(file),
+          message.id,
+          message.senderId,
+          'send',
+          'complete',
+          file.size,
+          paths.get(file.id) || ''
+        )
       if (conversation.kind !== 'self')
         this.queue(
           {
@@ -279,7 +340,7 @@ export class Store {
   }
   receive(event: WireEvent): boolean {
     const digest = createHash('sha256').update(JSON.stringify(event)).digest('hex')
-    const duplicate = this.db.prepare('SELECT digest FROM inbox WHERE id=?').get(event.id) as Row | undefined
+    const duplicate = this.sql('SELECT digest FROM inbox WHERE id=?').get(event.id) as Row | undefined
     if (duplicate) {
       if (duplicate.digest !== digest) throw new Error('事件标识冲突。')
       return false
@@ -289,31 +350,28 @@ export class Store {
       if (event.type === 'message') {
         if (this.message(event.message.id)) throw new Error('消息标识冲突。')
         this.insertMessage(event.message)
+        const insert = this.sql(
+          `INSERT INTO transfers(id,metadata,message_id,sender_id,direction,state) VALUES (?,?,?,?,?,?)`
+        )
         for (const file of event.message.attachments)
-          this.db
-            .prepare(
-              `INSERT INTO transfers(id,metadata,message_id,sender_id,direction,state) VALUES (?,?,?,?,?,?)`
-            )
-            .run(
-              file.id,
-              JSON.stringify(file),
-              event.message.id,
-              event.message.senderId,
-              'receive',
-              'offered'
-            )
+          insert.run(
+            file.id,
+            JSON.stringify(file),
+            event.message.id,
+            event.message.senderId,
+            'receive',
+            'offered'
+          )
       }
-      this.db.prepare('INSERT INTO inbox VALUES (?,?)').run(event.id, digest)
+      this.sql('INSERT INTO inbox VALUES (?,?)').run(event.id, digest)
     })
     return true
   }
   pending(peer: string): Delivery[] {
     return (
-      this.db
-        .prepare(
-          'SELECT rowid,peer_id,payload FROM deliveries WHERE peer_id=? AND done=0 ORDER BY rowid LIMIT 100'
-        )
-        .all(peer) as Row[]
+      this.sql(
+        'SELECT rowid,peer_id,payload FROM deliveries WHERE peer_id=? AND done=0 ORDER BY rowid LIMIT 100'
+      ).all(peer) as Row[]
     ).map((r) => ({
       rowid: Number(r.rowid),
       peerId: r.peer_id as string,
@@ -321,24 +379,21 @@ export class Store {
     }))
   }
   delivered(rowid: number): void {
-    this.db.prepare('UPDATE deliveries SET done=1 WHERE rowid=?').run(rowid)
+    this.sql('UPDATE deliveries SET done=1 WHERE rowid=?').run(rowid)
   }
 
-  transfers(): Transfer[] {
-    const receipts = new Map<string, Row[]>()
-    for (const row of this.db.prepare('SELECT * FROM receipts').all() as Row[]) {
-      const id = row.file_id as string
-      const list = receipts.get(id) || []
-      list.push(row)
-      receipts.set(id, list)
+  private withReceipts(rows: Row[]): Transfer[] {
+    if (!rows.length) return []
+    const receipts = new Map<string, Receipt[]>()
+    for (const row of this.sql(
+      'SELECT * FROM receipts WHERE file_id IN (SELECT value FROM json_each(?))'
+    ).all(JSON.stringify(rows.map((r) => r.id))) as Row[]) {
+      const list = receipts.get(row.file_id as string) || []
+      list.push({ peerId: row.peer_id as string, state: row.state as string, progress: Number(row.progress) })
+      receipts.set(row.file_id as string, list)
     }
-    return (this.db.prepare('SELECT * FROM transfers ORDER BY rowid DESC').all() as Row[]).map((r) =>
-      this.mapTransfer(r, receipts.get(r.id as string) || [])
-    )
-  }
-  private mapTransfer(r: Row, receipts: Row[]): Transfer {
-    return {
-      ...JSON.parse(r.metadata as string),
+    return rows.map((r) => ({
+      ...(JSON.parse(r.metadata as string) as Attachment),
       messageId: r.message_id as string,
       senderId: r.sender_id as string,
       direction: r.direction as Transfer['direction'],
@@ -348,25 +403,54 @@ export class Store {
       localPath: r.local_path as string,
       sourcePath: r.source_path as string,
       speed: 0,
-      receipts: receipts.map((p) => ({
-        peerId: p.peer_id as string,
-        state: p.state as string,
-        progress: Number(p.progress)
-      }))
+      queued: false,
+      receipts: receipts.get(r.id as string) || []
+    }))
+  }
+  /** The most recent transfers, plus active ones and any listed ids, newest first. */
+  transfers(limit = 300, include: string[] = []): Transfer[] {
+    return this.withReceipts(
+      this.sql(
+        `SELECT * FROM transfers WHERE rowid IN (SELECT rowid FROM transfers ORDER BY rowid DESC LIMIT ?)
+          OR state='transferring' OR id IN (SELECT value FROM json_each(?)) ORDER BY rowid DESC`
+      ).all(limit, JSON.stringify(include)) as Row[]
+    )
+  }
+  /** Transfers belonging to the given messages, e.g. one page of history. */
+  transfersFor(messageIds: string[]): Transfer[] {
+    if (!messageIds.length) return []
+    return this.withReceipts(
+      this.sql(
+        'SELECT * FROM transfers WHERE message_id IN (SELECT value FROM json_each(?)) ORDER BY rowid'
+      ).all(JSON.stringify(messageIds)) as Row[]
+    )
+  }
+  transfer(id: string): Transfer | undefined {
+    const row = this.sql('SELECT * FROM transfers WHERE id=?').get(id) as Row | undefined
+    return row ? this.withReceipts([row])[0] : undefined
+  }
+  transferStats(): Omit<TransferStats, 'queued'> {
+    const row = this.sql(
+      `SELECT
+        coalesce(sum(state='transferring'),0) AS active,
+        coalesce(sum(direction='receive' AND state IN ('offered','paused','failed')),0) AS pending,
+        coalesce(sum(direction='receive' AND state='complete'),0) AS received,
+        coalesce(sum(CASE WHEN direction='receive' AND state='complete' THEN json_extract(metadata,'$.size') END),0) AS received_bytes,
+        coalesce(sum(direction='send'),0) AS sent
+      FROM transfers`
+    ).get() as Row
+    return {
+      active: Number(row.active),
+      pending: Number(row.pending),
+      received: Number(row.received),
+      receivedBytes: Number(row.received_bytes),
+      sent: Number(row.sent)
     }
   }
   receipt(fileId: string, peerId: string, state: string, progress: number): void {
-    this.db
-      .prepare(
-        "INSERT INTO receipts VALUES (?,?,?,?) ON CONFLICT(file_id,peer_id) DO UPDATE SET state=excluded.state,progress=excluded.progress WHERE receipts.state!='complete' OR excluded.state='complete'"
-      )
-      .run(fileId, peerId, state, progress)
-  }
-  transfer(id: string): Transfer | undefined {
-    const row = this.db.prepare('SELECT * FROM transfers WHERE id=?').get(id) as Row | undefined
-    return row
-      ? this.mapTransfer(row, this.db.prepare('SELECT * FROM receipts WHERE file_id=?').all(id) as Row[])
-      : undefined
+    this.sql(
+      "INSERT INTO receipts VALUES (?,?,?,?) ON CONFLICT(file_id,peer_id) DO UPDATE SET state=excluded.state,progress=excluded.progress WHERE receipts.state!='complete' OR excluded.state='complete'"
+    ).run(fileId, peerId, state, progress)
   }
   updateTransfer(
     id: string,
@@ -375,11 +459,9 @@ export class Store {
     const map = { state: 'state', progress: 'progress', error: 'error', localPath: 'local_path' } as const
     const entries = Object.entries(values).filter(([k]) => k in map)
     if (!entries.length) return
-    this.db
-      .prepare(
-        `UPDATE transfers SET ${entries.map(([k]) => `${map[k as keyof typeof map]}=?`).join(',')} WHERE id=?`
-      )
-      .run(...entries.map(([, v]) => v as string | number), id)
+    this.sql(
+      `UPDATE transfers SET ${entries.map(([k]) => `${map[k as keyof typeof map]}=?`).join(',')} WHERE id=?`
+    ).run(...entries.map(([, v]) => v as string | number), id)
   }
   transaction(fn: () => void): void {
     this.db.exec('BEGIN IMMEDIATE')
@@ -392,6 +474,7 @@ export class Store {
     }
   }
   close(): void {
+    this.statements.clear()
     this.db.close()
   }
 }

@@ -2,13 +2,13 @@ import { after, before, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, open, readFile, rm, stat, writeFile, appendFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, dirname } from 'node:path'
+import { join } from 'node:path'
 import https from 'node:https'
 import { randomUUID } from 'node:crypto'
 import { LanNode, CHUNK_SIZE } from '../src/main/core/node'
+import { MAX_ACTIVE_RECEIVES } from '../src/shared/types'
 import { hashFile, safeName } from '../src/main/core/files'
 import type { WireEvent } from '../src/shared/validation'
-import type { Transfer } from '../src/shared/types'
 
 let directory: string, a: LanNode, b: LanNode, c: LanNode
 let direct = ''
@@ -235,6 +235,49 @@ test('empty files, safe Windows filenames, multibyte names and hash mismatch', a
   await b.receiveFile(offer.id)
   assert.equal(b.store.transfer(offer.id)?.state, 'failed')
   assert.equal(b.store.transfer(offer.id)?.progress, 0)
+  const page = b.history(direct)
+  assert.ok(page.transfers.some((f) => f.id === empty.id && f.state === 'complete'))
+  assert.ok(page.messages.some((m) => m.attachments.some((a) => a.id === empty.id)))
+})
+
+test('receive requests beyond the slot limit wait in order and can be withdrawn', async () => {
+  const names = Array.from({ length: MAX_ACTIVE_RECEIVES + 2 }, (_, i) => `queued-${i}.bin`)
+  for (const name of names) {
+    const path = join(directory, name)
+    await writeFile(path, Buffer.alloc(CHUNK_SIZE + 1024, name.charCodeAt(7)))
+    await a.send(direct, '', [path])
+  }
+  await eventually(() => names.every((name) => b.store.transfers().some((f) => f.name === name)), 'offers')
+  const ids = names.map((name) => b.store.transfers().find((f) => f.name === name)!.id)
+  const downloads = ids.map((id) => b.requestFile(id))
+  const queued = () =>
+    b
+      .snapshot()
+      .transfers.filter((f) => f.queued)
+      .map((f) => f.id)
+  assert.deepEqual(queued().sort(), ids.slice(MAX_ACTIVE_RECEIVES).sort())
+  assert.equal(b.snapshot().transferStats.queued, 2)
+  await b.pauseFile(ids.at(-1)!)
+  await downloads.at(-1)
+  assert.equal(b.store.transfer(ids.at(-1)!)?.state, 'offered')
+  assert.deepEqual(queued(), [ids[MAX_ACTIVE_RECEIVES]])
+  await Promise.all(downloads)
+  for (const id of ids.slice(0, -1)) assert.equal(b.store.transfer(id)?.state, 'complete')
+  await b.requestFile(ids.at(-1)!)
+  assert.equal(b.store.transfer(ids.at(-1)!)?.state, 'complete')
+  assert.throws(() => b.requestFile(randomUUID()), /未找到/)
+  const stats = b.store.transferStats()
+  assert.ok(stats.received >= names.length && stats.receivedBytes >= names.length * CHUNK_SIZE)
+})
+
+test('peer refreshes only report changes the interface can show', () => {
+  const { host, port, lastSeen: _lastSeen, online: _online, ...profile } = a.store.peer(b.profile.id)!
+  assert.equal(a.store.upsertPeer(profile, host, port), false)
+  assert.equal(a.store.upsertPeer({ ...profile, status: '在会议室' }, host, port), true)
+  assert.equal(a.store.upsertPeer({ ...profile, status: '在会议室' }, host, port), false)
+  a.store.offline(b.profile.id)
+  assert.equal(a.store.upsertPeer(profile, host, port), true)
+  assert.equal(a.store.peer(b.profile.id)?.online, true)
 })
 
 test('byte ranges preserve offsets beyond 4 GiB', { skip: process.platform === 'win32' }, async () => {

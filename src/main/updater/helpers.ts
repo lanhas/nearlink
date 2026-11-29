@@ -15,25 +15,41 @@ export function windowsHelperArguments(script = windowsBootstrap): string[] {
   ]
 }
 
-export const macHelper = String.raw`#!/bin/sh
-set -u
-old_pid="$1"
+// Chromium does not mark every descriptor close-on-exec, so helpers inherit the old
+// instance's sockets and would pass them on to the new version. Bash can close
+// descriptors above 9; plain sh cannot, so this is skipped there. Run with -c so no
+// descriptor is reading the script itself.
+export const closeInherited = [
+  'if [ -n "${BASH_VERSION:-}" ]; then',
+  '  for fd in $(ls /proc/$$/fd 2>/dev/null || ls /dev/fd); do',
+  '    if [ "$fd" -gt 2 ]; then eval "exec $fd>&-"; fi',
+  '  done 2>/dev/null',
+  'fi',
+  ''
+].join('\n')
+
+// macOS app bundles and Linux AppImages: swap the application while it is closed, start
+// the new version and restore the previous one if it does not report healthy in time.
+export const posixHelper = String.raw`set -u
+${closeInherited}old_pid="$1"
 target="$2"
 candidate="$3"
 backup="$4"
 stage="$5"
 job="$6"
 id="$7"
+executable="$8"
+package="$9"
 moved=0
 installed=0
 new_pid=""
 rollback() {
   if [ -n "$new_pid" ]; then kill "$new_pid" 2>/dev/null || true; sleep 1; fi
-  if [ "$moved" = 1 ] && [ -d "$backup" ]; then
+  if [ "$moved" = 1 ] && [ -e "$backup" ]; then
     if [ "$installed" = 1 ]; then /bin/rm -rf "$target"; fi
     /bin/mv "$backup" "$target" || exit 3
   fi
-  "$target/Contents/MacOS/Nearlink" --nearlink-update-failed >> "$job/relaunch.log" 2>&1 &
+  "$executable" --nearlink-update-failed >> "$job/relaunch.log" 2>&1 &
   printf '{"status":"failed","pid":%s}' "$!" > "$job/result.json"
   exit 1
 }
@@ -44,22 +60,67 @@ while kill -0 "$old_pid" 2>/dev/null; do
   if [ "$count" -ge 300 ]; then exit 2; fi
   sleep 0.2
 done
+# Give the old instance's child processes a moment to exit as well.
+sleep 1
 /bin/mv "$target" "$backup" || rollback
 moved=1
 /bin/mv "$candidate" "$target" || rollback
 installed=1
-"$target/Contents/MacOS/Nearlink" "--nearlink-update-job=$id" >> "$job/relaunch.log" 2>&1 &
+"$executable" "--nearlink-update-job=$id" >> "$job/relaunch.log" 2>&1 &
 new_pid=$!
 count=0
 while [ ! -f "$job/healthy.json" ]; do
   count=$((count + 1))
   if [ "$count" -ge 225 ]; then rollback; fi
-  if ! kill -0 "$new_pid" 2>/dev/null; then rollback; fi
+  if ! kill -0 "$new_pid" 2>/dev/null; then
+    # It may have reported healthy just before exiting.
+    if [ -f "$job/healthy.json" ]; then break; fi
+    rollback
+  fi
   sleep 0.2
 done
 printf '%s' '{"status":"complete"}' > "$job/result.json"
-/bin/rm -rf "$stage"
-/bin/rm -f "$job/Nearlink-mac-arm64.zip"
+if [ -n "$stage" ]; then /bin/rm -rf "$stage"; else /bin/rm -f "$backup"; fi
+/bin/rm -f "$package"
+`
+
+// After a package install: wait for the running version to exit, then start the new one.
+export const relaunchHelper = String.raw`${closeInherited}old_pid="$1"
+shift
+count=0
+while kill -0 "$old_pid" 2>/dev/null; do
+  count=$((count + 1))
+  if [ "$count" -ge 300 ]; then exit 2; fi
+  sleep 0.2
+done
+sleep 1
+exec "$@"
+`
+
+// Runs as root through pkexec with the package path, its SHA-256 and the expected
+// version as arguments. The checks run on a root-owned copy, so the file cannot be
+// swapped by another process between verification and installation.
+export const debInstallScript = String.raw`set -eu
+package="$1"
+sha256="$2"
+version="$3"
+stage="$(mktemp -d /tmp/nearlink-update.XXXXXXXX)"
+trap 'rm -rf "$stage"' EXIT
+cp -- "$package" "$stage/nearlink.deb"
+if ! printf '%s  %s\n' "$sha256" "$stage/nearlink.deb" | sha256sum --check --status; then
+  echo 'Package checksum mismatch.' >&2
+  exit 3
+fi
+if [ "$(dpkg-deb --field "$stage/nearlink.deb" Package)" != nearlink ] || [ "$(dpkg-deb --field "$stage/nearlink.deb" Version)" != "$version" ]; then
+  echo 'Unexpected package name or version.' >&2
+  exit 4
+fi
+export DEBIAN_FRONTEND=noninteractive
+if command -v apt-get >/dev/null 2>&1; then
+  apt-get install -y -o DPkg::Lock::Timeout=120 "$stage/nearlink.deb"
+else
+  dpkg -i "$stage/nearlink.deb"
+fi
 `
 
 export const windowsHelper = String.raw`

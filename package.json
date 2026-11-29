@@ -1,7 +1,13 @@
 {
   "name": "nearlink",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "邻线 Nearlink — 局域网聊天与文件传输",
+  "homepage": "https://github.com/lanhas/nearlink",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lanhas/nearlink.git"
+  },
+  "desktopName": "io.nearlink.Nearlink.desktop",
   "private": true,
   "type": "module",
   "main": "./out/main/index.js",
@@ -19,6 +25,7 @@
     "icons": "node --import tsx scripts/icons.ts",
     "dist:mac": "npm run build && electron-builder --mac --arm64 --publish never",
     "dist:win": "npm run build && electron-builder --win --x64 --publish never",
+    "dist:linux": "npm run build && electron-builder --linux --x64 --publish never",
     "dist:dir": "npm run build && electron-builder --dir --publish never",
     "smoke": "node --import tsx scripts/smoke.ts",
     "smoke:update": "node --import tsx scripts/update-smoke.ts",
@@ -74,6 +81,7 @@
     ],
     "asar": true,
     "npmRebuild": false,
+    "afterPack": "scripts/after-pack.cjs",
     "mac": {
       "category": "public.app-category.social-networking",
       "icon": "build/icon.icns",
@@ -114,6 +122,39 @@
     },
     "portable": {
       "artifactName": "Nearlink-win-x64-portable.exe"
+    },
+    "linux": {
+      "target": [
+        "deb",
+        "AppImage"
+      ],
+      "executableName": "nearlink",
+      "syncDesktopName": true,
+      "icon": "build/icons",
+      "category": "Network;InstantMessaging;FileTransfer",
+      "maintainer": "lanhas <lanhas@users.noreply.github.com>",
+      "vendor": "lanhas",
+      "synopsis": "LAN chat and file transfer without accounts",
+      "description": "Chat and send files to devices on your local network. No account or server required.",
+      "desktop": {
+        "entry": {
+          "Name[zh_CN]": "Nearlink 邻线",
+          "GenericName": "LAN Messenger",
+          "GenericName[zh_CN]": "局域网聊天与文件传输",
+          "Comment[zh_CN]": "无需账号的局域网聊天与文件传输",
+          "Keywords": "LAN;chat;messenger;file;transfer;share;Nearlink;",
+          "Keywords[zh_CN]": "局域网;聊天;文件;传输;互传;邻线;",
+          "StartupNotify": "true"
+        }
+      }
+    },
+    "deb": {
+      "artifactName": "Nearlink-linux-amd64.deb",
+      "packageCategory": "net",
+      "priority": "optional"
+    },
+    "appImage": {
+      "artifactName": "Nearlink-linux-x86_64.AppImage"
     },
     "publish": {
       "provider": "github",
