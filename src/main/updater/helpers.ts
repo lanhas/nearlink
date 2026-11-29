@@ -130,13 +130,25 @@ $job = Get-Content -LiteralPath $env:NEARLINK_UPDATE_JOB_FILE -Raw -Encoding UTF
 $moved = $false
 $started = $null
 function Log-Update($message) {
-  [IO.File]::AppendAllText((Join-Path $job.directory 'helper-trace.log'), ((Get-Date -Format o) + ' ' + $message + [Environment]::NewLine))
+  # Logging must never change the outcome of an update.
+  try { [IO.File]::AppendAllText((Join-Path $job.directory 'helper-trace.log'), ((Get-Date -Format o) + ' ' + $message + [Environment]::NewLine)) } catch {}
 }
 function Move-WithRetry($from, $to) {
   for ($attempt = 0; $attempt -lt 50; $attempt++) {
     try { Move-Item -LiteralPath $from -Destination $to -ErrorAction Stop; return }
     catch { if ($attempt -eq 49) { throw }; Start-Sleep -Milliseconds 200 }
   }
+}
+# Files can stay locked for a while after an update, for example while an antivirus scans
+# the old EXE. Retry, then leave the file in place instead of failing.
+function Remove-WithRetry($path) {
+  for ($attempt = 0; $attempt -lt 150; $attempt++) {
+    try {
+      if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -ErrorAction Stop }
+      return
+    } catch { Start-Sleep -Milliseconds 200 }
+  }
+  Log-Update "Could not remove $path; it was left in place."
 }
 try {
   Log-Update "Helper $PID started; waiting for application $($job.pid)"
@@ -166,10 +178,7 @@ try {
     Start-Sleep -Milliseconds 200
     $started.Refresh()
   }
-  [IO.File]::WriteAllText((Join-Path $job.directory 'result.json'), '{"status":"complete"}')
   Log-Update 'Updated application is healthy'
-  if ($moved) { Remove-Item -LiteralPath $job.backup -Force }
-  Remove-Item -LiteralPath $job.package -Force
 } catch {
   $_ | Out-File -LiteralPath (Join-Path $job.directory 'helper-error.log') -Encoding UTF8
   if ($started -and !$started.HasExited) { Stop-Process -Id $started.Id -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }
@@ -181,6 +190,12 @@ try {
   if (Test-Path -LiteralPath $job.target) { Start-Process -FilePath $job.target -ArgumentList '--nearlink-update-failed' }
   exit 1
 }
+# The new version is installed and healthy. Nothing below may roll it back: cleanup is
+# best effort, and the result is written last so it marks the final state.
+if ($moved) { Remove-WithRetry $job.backup }
+Remove-WithRetry $job.package
+try { [IO.File]::WriteAllText((Join-Path $job.directory 'result.json'), '{"status":"complete"}') }
+catch { Log-Update "Could not write the result: $_" }
 `
 
 // libuv assigns direct non-detached children to a kill-on-parent-exit job, but

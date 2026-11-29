@@ -1,6 +1,6 @@
 {
   "name": "nearlink",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "邻线 Nearlink — 局域网聊天与文件传输",
   "homepage": "https://github.com/lanhas/nearlink",
   "repository": {
