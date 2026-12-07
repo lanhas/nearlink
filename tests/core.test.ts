@@ -241,6 +241,38 @@ test('empty files, safe Windows filenames, multibyte names and hash mismatch', a
   assert.ok(page.messages.some((m) => m.attachments.some((a) => a.id === empty.id)))
 })
 
+test('forwarding resends text and files; deleting keeps what another message or the user still owns', async () => {
+  const source = join(directory, 'forward-me.txt')
+  await writeFile(source, 'forwarded content')
+  await a.send(direct, '请看附件', [source])
+  await eventually(() => b.store.transfers().some((f) => f.name === 'forward-me.txt'), 'file offer')
+  const offer = b.store.transfers().find((f) => f.name === 'forward-me.txt')!
+  const notes = b.store.conversations().find((v) => v.kind === 'self')!.id
+  await assert.rejects(b.forward(offer.messageId, notes), /还没有接收完成/)
+  await b.receiveFile(offer.id)
+  const received = b.store.transfer(offer.id)!.localPath
+  await b.forward(offer.messageId, notes)
+  const forwarded = b.store.messages(notes).at(-1)!
+  assert.equal(forwarded.text, '请看附件')
+  const [copy] = b.store.transfersFor([forwarded.id])
+  assert.equal(copy.direction, 'send')
+  assert.equal(copy.sourcePath, received)
+
+  // The forward still sends the received copy, so it stays until the forward goes too.
+  await b.deleteMessage(offer.messageId)
+  assert.equal(b.store.message(offer.messageId), undefined)
+  assert.equal(b.store.transfer(offer.id), undefined)
+  assert.equal(await readFile(received, 'utf8'), 'forwarded content')
+  await b.deleteMessage(forwarded.id)
+  await assert.rejects(stat(received), { code: 'ENOENT' })
+
+  // A file sent from elsewhere on disk belongs to the user and is never removed.
+  const sent = a.store.messages(direct).find((m) => m.text === '请看附件')!
+  await a.deleteMessage(sent.id)
+  assert.equal(a.store.message(sent.id), undefined)
+  assert.equal(await readFile(source, 'utf8'), 'forwarded content')
+})
+
 test('receive requests beyond the slot limit wait in order and can be withdrawn', async () => {
   const names = Array.from({ length: MAX_ACTIVE_RECEIVES + 2 }, (_, i) => `queued-${i}.bin`)
   for (const name of names) {

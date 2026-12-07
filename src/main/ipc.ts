@@ -19,6 +19,7 @@ import { z } from 'zod'
 import type { DraftFile, ProfileUpdate, Snapshot } from '../shared/types'
 import { idSchema } from '../shared/validation'
 import { mimeType } from './core/files'
+import { fileMessage } from './core/tree'
 import type { LanNode } from './core/node'
 import type { UpdateController } from './updater/controller'
 import { RELEASE_BASE } from './updater/manifest'
@@ -128,6 +129,15 @@ export function wireIPC(context: IpcContext): void {
       return fn(...(args as never[]))
     })
   }
+  // File operations report what went wrong in words rather than error codes.
+  const handleFiles = (channel: string, fn: (...args: never[]) => unknown): void =>
+    handle(channel, async (...args: never[]) => {
+      try {
+        return await fn(...args)
+      } catch (error) {
+        throw new Error(fileMessage(error))
+      }
+    })
   const registerFiles = async (paths: string[]): Promise<DraftFile[]> => {
     if (paths.length > 32 || drafts.size + paths.length > 128) throw new Error('一次最多添加 32 个文件。')
     const result: DraftFile[] = []
@@ -339,65 +349,65 @@ export function wireIPC(context: IpcContext): void {
       : await dialog.showOpenDialog(options)
     return result.canceled || !result.filePaths[0] ? null : result.filePaths[0]
   }
-  handle('files-state', () => node().filesState())
-  handle('files-list', (location: unknown) => jobs().listing(fileLocation.parse(location)))
-  handle('files-shares', (peer: string) => jobs().shares(peerId.parse(peer)))
-  handle('files-add-root', async () => {
+  handleFiles('files-state', () => node().filesState())
+  handleFiles('files-list', (location: unknown) => jobs().listing(fileLocation.parse(location)))
+  handleFiles('files-shares', (peer: string) => jobs().shares(peerId.parse(peer)))
+  handleFiles('files-add-root', async () => {
     const folder = await chooseFolder('选择本机文件夹')
     return folder ? jobs().addRoot(folder) : null
   })
-  handle('files-remove-root', (id: string) => jobs().removeRoot(z.string().max(100).parse(id)))
-  handle('files-mkdir', (location: unknown, name: string) =>
+  handleFiles('files-remove-root', (id: string) => jobs().removeRoot(z.string().max(100).parse(id)))
+  handleFiles('files-mkdir', (location: unknown, name: string) =>
     jobs().mkdir(fileLocation.parse(location), fileName.parse(name))
   )
-  handle('files-rename', (location: unknown, from: string, to: string) =>
+  handleFiles('files-rename', (location: unknown, from: string, to: string) =>
     jobs().rename(fileLocation.parse(location), fileName.parse(from), fileName.parse(to))
   )
-  handle('files-remove', (location: unknown, names: string[]) =>
+  handleFiles('files-remove', (location: unknown, names: string[]) =>
     jobs().remove(fileLocation.parse(location), z.array(fileName).min(1).max(1000).parse(names))
   )
-  handle('files-transfer', (from: unknown, names: string[], to: unknown) =>
+  handleFiles('files-transfer', (from: unknown, names: string[], to: unknown) =>
     jobs().transfer(
       fileLocation.parse(from),
       z.array(fileName).min(1).max(1000).parse(names),
       fileLocation.parse(to)
     )
   )
-  handle('files-open', async (location: unknown, name: string) => {
+  handleFiles('files-open', async (location: unknown, name: string) => {
     const path = await (await jobs().local(localLocation.parse(location))).locate(fileName.parse(name))
     const error = await shell.openPath(path)
     if (error) throw new Error(error)
   })
-  handle('files-reveal', async (location: unknown, name: string) => {
+  handleFiles('files-reveal', async (location: unknown, name: string) => {
     shell.showItemInFolder(
       await (await jobs().local(localLocation.parse(location))).locate(fileName.parse(name))
     )
   })
-  handle('files-add-share', async () => {
+  handleFiles('files-add-share', async () => {
     const folder = await chooseFolder('选择要共享的文件夹')
     return folder ? node().shares.add(folder) : null
   })
-  handle('files-update-share', (id: string, patch: unknown) =>
+  handleFiles('files-update-share', (id: string, patch: unknown) =>
     node().shares.update(
       z.uuid().parse(id),
       z.object({ name: z.string().max(80).optional(), grants: grants.optional() }).parse(patch)
     )
   )
-  handle('files-remove-share', (id: string) => node().shares.remove(z.uuid().parse(id)))
-  handle('files-reveal-share', async (id: string) => {
+  handleFiles('files-remove-share', (id: string) => node().shares.remove(z.uuid().parse(id)))
+  handleFiles('files-reveal-share', async (id: string) => {
     const share = node().shares.find(z.uuid().parse(id))
     if (!share) throw new Error('共享文件夹不存在。')
     const error = await shell.openPath(share.path)
     if (error) throw new Error(error)
   })
-  handle('files-save-pair', (pair: unknown) => jobs().savePair(pairSchema.parse(pair)))
-  handle('files-remove-pair', (id: string) => jobs().removePair(z.uuid().parse(id)))
-  handle('files-sync', (id: string, direction: string) =>
+  handleFiles('files-save-pair', (pair: unknown) => jobs().savePair(pairSchema.parse(pair)))
+  handleFiles('files-remove-pair', (id: string) => jobs().removePair(z.uuid().parse(id)))
+  handleFiles('files-sync', (id: string, direction: string) =>
     jobs().sync(z.uuid().parse(id), z.enum(['push', 'pull']).parse(direction))
   )
-  handle('files-confirm', (id: string) => jobs().confirm(z.uuid().parse(id)))
-  handle('files-cancel', (id: string) => jobs().cancel(z.uuid().parse(id)))
-  handle('files-clear', () => jobs().clear())
+  handleFiles('files-confirm', (id: string) => jobs().confirm(z.uuid().parse(id)))
+  handleFiles('files-cancel', (id: string) => jobs().cancel(z.uuid().parse(id)))
+  handleFiles('files-clear', () => jobs().clear())
   handle('open-data', () => {
     void shell.openPath(app.getPath('userData'))
   })

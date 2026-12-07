@@ -1,6 +1,7 @@
 import {
   ArrowUpDown,
   Download,
+  FolderSync,
   Hash,
   MessagesSquare,
   Monitor,
@@ -15,7 +16,7 @@ import { lastSeen, listTime, modifierKey } from '../lib/format'
 import { api } from '../lib/api'
 import { Avatar, CountBadge, Mark, PlatformIcon } from '../components/ui'
 
-export type View = 'chat' | 'devices' | 'transfers'
+export type View = 'chat' | 'files' | 'devices' | 'transfers'
 export type Panel = 'profile' | 'settings' | 'connect' | 'group' | 'search' | 'updates' | null
 
 export function Rail({
@@ -23,12 +24,15 @@ export function Rail({
   view,
   setView,
   update,
+  jobs,
   openPanel
 }: {
   snapshot: Snapshot
   view: View
   setView: (view: View) => void
   update?: UpdateState
+  /** File transfers and syncs in progress. */
+  jobs: number
   openPanel: (panel: Panel) => void
 }) {
   const unread = snapshot.conversations.reduce((n, c) => n + c.unread, 0)
@@ -36,6 +40,7 @@ export function Rail({
   const updateReady = update?.status === 'available' || update?.status === 'ready'
   const nav: [View, string, typeof MessagesSquare, number, string][] = [
     ['chat', '会话', MessagesSquare, unread, '条未读'],
+    ['files', '文件', FolderSync, jobs, '个文件任务'],
     ['devices', '设备', Monitor, 0, ''],
     ['transfers', '传输', ArrowUpDown, moving, '个传输']
   ]
@@ -221,7 +226,7 @@ export function Sidebar({
           <div className="sidebar-empty">
             <Wifi size={18} />
             <p>还没有发现设备</p>
-            <span>在同一局域网的另一台设备上打开邻线，会自动出现在这里。</span>
+            <span>在同一局域网的另一台设备上打开 Nearlink，会自动出现在这里。</span>
             <button className="secondary-button small" onClick={() => openPanel('connect')}>
               <Plus size={14} />
               通过地址连接

@@ -1,6 +1,6 @@
 import { _electron as electron, expect } from '@playwright/test'
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
-import { resolve, join } from 'node:path'
+import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { createRequire } from 'node:module'
 import { LanNode } from '../src/main/core/node'
 import sharp from 'sharp'
@@ -17,6 +17,11 @@ const env: Record<string, string> = Object.fromEntries(
 delete env.ELECTRON_RUN_AS_NODE
 env.NEARLINK_DATA_DIR = join(directory, 'desktop')
 env.NEARLINK_NO_DISCOVERY = '1'
+// Desktop sessions run with a UTF-8 locale. Under the bare POSIX locale of some containers, Chromium aborts
+// when it reads copied files whose names are not ASCII.
+if (process.platform === 'linux' && !/utf-?8/i.test(env.LC_ALL || env.LC_CTYPE || env.LANG || '')) {
+  env.LC_ALL = 'C.UTF-8'
+}
 // NEARLINK_SMOKE_SCALE=2 captures documentation screenshots at Retina/HiDPI density.
 const scale = /^[1-3]$/.test(process.env.NEARLINK_SMOKE_SCALE || '')
   ? [`--force-device-scale-factor=${process.env.NEARLINK_SMOKE_SCALE}`]
@@ -237,6 +242,8 @@ try {
 
   await mkdir('docs/assets', { recursive: true })
   const settle = async () => {
+    const dismiss = page.getByRole('button', { name: '关闭提示', exact: true })
+    if (await dismiss.count()) await dismiss.click({ timeout: 2_000 }).catch(() => {})
     await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
     await page.mouse.move(2, 600)
   }
@@ -316,9 +323,9 @@ try {
     .toBe(true)
   console.log('PASS: native file selection, capability tokens and file send UI')
 
-  // Keep the user's previous clipboard in process memory and restore it immediately.
-  await application.evaluate(
-    async ({ clipboard, ClipboardItem }, png) => {
+  // Keep the user's previous clipboard in process memory and restore it right after each check.
+  const saveClipboard = () =>
+    application.evaluate(async ({ clipboard, ClipboardItem }) => {
       const previous = await Promise.all(
         (await clipboard.read())
           .filter((item) => item.types.length > 0)
@@ -333,23 +340,276 @@ try {
       )
       ;(globalThis as unknown as { restoreClipboard: () => Promise<void> }).restoreClipboard = () =>
         previous.length ? clipboard.write(previous) : Promise.resolve(clipboard.clear())
+    })
+  const restoreClipboard = () =>
+    application.evaluate(async () => {
+      const scope = globalThis as unknown as { restoreClipboard?: () => Promise<void> }
+      await scope.restoreClipboard?.()
+      delete scope.restoreClipboard
+    })
+  const paste = () => page.keyboard.press(process.platform === 'darwin' ? 'Meta+V' : 'Control+V')
+  const composer = page.getByRole('textbox', { name: '消息', exact: true })
+
+  await saveClipboard()
+  await application.evaluate(
+    async ({ clipboard, ClipboardItem }, png) => {
       await clipboard.write([
         new ClipboardItem({ 'image/png': new Blob([new Uint8Array(png)], { type: 'image/png' }) })
       ])
     },
     Array.from(await readFile(image))
   )
-  await page.getByRole('textbox', { name: '消息', exact: true }).focus()
-  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+V' : 'Control+V')
+  await composer.focus()
+  await paste()
   await expect(page.locator('.draft-file')).toHaveCount(1)
   await expect(page.locator('.draft-file')).toContainText('.png')
   await page.getByRole('button', { name: '移除附件', exact: true }).click()
-  await application.evaluate(async () => {
-    const scope = globalThis as unknown as { restoreClipboard?: () => Promise<void> }
-    await scope.restoreClipboard?.()
-    delete scope.restoreClipboard
-  })
+  await restoreClipboard()
   console.log('PASS: native clipboard image paste; original clipboard restored')
+
+  // A file copied in Finder, Explorer or Files: the clipboard holds its URI and its name as text.
+  await saveClipboard()
+  await application.evaluate(async ({ clipboard, ClipboardItem }, path) => {
+    const { pathToFileURL } = process.getBuiltinModule('node:url') as typeof import('node:url')
+    const { basename } = process.getBuiltinModule('node:path') as typeof import('node:path')
+    await clipboard.write([
+      new ClipboardItem({ 'text/uri-list': pathToFileURL(path).href, 'text/plain': basename(path) })
+    ])
+  }, note)
+  await composer.focus()
+  await paste()
+  await expect(page.locator('.draft-file')).toHaveCount(1)
+  await expect(page.locator('.draft-file')).toContainText('附件测试.md')
+  assert.equal(await composer.inputValue(), '', 'the file name is not pasted as text')
+  await page.getByRole('button', { name: '移除附件', exact: true }).click()
+  await restoreClipboard()
+  console.log('PASS: files copied in a file manager paste as attachments, not as their names')
+
+  // Native context menus cannot be clicked by Playwright: pick the item from the main process.
+  const chooseMenu = (label: string) =>
+    application.evaluate(({ Menu }, label) => {
+      const original = Menu.prototype.popup
+      Menu.prototype.popup = function (this: Electron.Menu, options?: Electron.PopupOptions) {
+        Menu.prototype.popup = original
+        ;(globalThis as unknown as { menuLabels: string[] }).menuLabels = this.items.map((i) => i.label)
+        this.items.find((item) => item.label === label)?.click()
+        options?.callback?.()
+      }
+    }, label)
+  const menuLabels = () =>
+    application.evaluate(() => (globalThis as unknown as { menuLabels: string[] }).menuLabels)
+  const reply = page.locator('.message-row').filter({ hasText: '收到，图片和文件都到了' })
+  await chooseMenu('复制')
+  await reply.locator('.message-text').click({ button: 'right' })
+  await expect
+    .poll(() => application.evaluate(({ clipboard }) => clipboard.readText()))
+    .toBe('收到，图片和文件都到了。')
+  assert.deepEqual(await menuLabels(), ['复制', '', '转发…', '', '删除'])
+  await chooseMenu('')
+  await page.locator('.message-row').filter({ hasText: '项目资料.bin' }).locator('.file-info').click({
+    button: 'right'
+  })
+  await expect
+    .poll(menuLabels)
+    .toEqual(expect.arrayContaining(['打开', '在文件夹中显示', '另存为…', '转发…', '删除']))
+  await chooseMenu('转发…')
+  await reply.locator('.message-text').click({ button: 'right' })
+  await page.getByRole('dialog').locator('.forward-target').filter({ hasText: '随手记' }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect
+    .poll(
+      async () =>
+        (await page.evaluate(() => window.nearlink.snapshot())).conversations.find((c) => c.kind === 'self')
+          ?.lastText
+    )
+    .toBe('收到，图片和文件都到了。')
+  await application.evaluate(({ dialog }) => {
+    const original = dialog.showMessageBox
+    dialog.showMessageBox = (async () => {
+      dialog.showMessageBox = original
+      return { response: 0, checkboxChecked: false }
+    }) as typeof dialog.showMessageBox
+  })
+  await chooseMenu('删除')
+  await reply.locator('.message-text').click({ button: 'right' })
+  await expect(reply).toHaveCount(0)
+  console.log('PASS: message context menu copies, forwards and deletes; no more hover copy button')
+
+  // Files: the study PC (B) shares its code folder; this laptop (A) keeps its own copy in sync.
+  const laptop = join(directory, 'laptop', 'code'),
+    study = join(directory, 'study', 'code')
+  const put = async (root: string, path: string, text: string) => {
+    await mkdir(dirname(join(root, path)), { recursive: true })
+    await writeFile(join(root, path), text)
+  }
+  for (const [path, text] of Object.entries({
+    'README.md': '# code\nShared between the laptop and the study PC.\n',
+    'src/main.ts': 'export const answer = 42\n',
+    'src/util.ts': 'export const twice = (n: number) => n * 2\n',
+    'docs/notes.md': 'Meeting notes\n',
+    'assets/logo.svg': '<svg xmlns="http://www.w3.org/2000/svg"/>\n',
+    'node_modules/left-pad/index.js': 'module.exports = () => {}\n'
+  }))
+    await put(laptop, path, text)
+  // The study PC's copies are a day old; same-sized ones are then compared by content.
+  const yesterday = new Date(Date.now() - 86_400_000)
+  for (const [path, text] of Object.entries({
+    'README.md': '# code\nAn older copy.\n',
+    'src/main.ts': 'export const answer = 41\n',
+    'design.fig': 'a design file kept on the study PC\n',
+    'stale.txt': 'removed on the laptop long ago\n'
+  })) {
+    await put(study, path, text)
+    await utimes(join(study, path), yesterday, yesterday)
+  }
+  const share = clients[0].shares.add(study)
+  clients[0].shares.update(share.id, { grants: { [desktop.profile.id]: 'write' } })
+  const files = () => page.evaluate(() => window.nearlink.files.state())
+  const settled = async () => {
+    await expect
+      .poll(
+        async () => (await files()).jobs.every((job) => ['done', 'failed', 'cancelled'].includes(job.state)),
+        {
+          timeout: 20_000
+        }
+      )
+      .toBe(true)
+    const jobs = (await files()).jobs
+    assert.deepEqual(
+      jobs.filter((job) => job.state !== 'done' || job.failed),
+      [],
+      'every file job finished without errors'
+    )
+  }
+  const read = (root: string, path: string) => readFile(join(root, path), 'utf8')
+
+  await page.getByRole('button', { name: '文件', exact: true }).click()
+  await expect(page.locator('.sidebar')).toHaveCount(0)
+  await application.evaluate(({ dialog }, path) => {
+    const original = dialog.showOpenDialog
+    dialog.showOpenDialog = async () => {
+      dialog.showOpenDialog = original
+      return { canceled: false, filePaths: [path] }
+    }
+  }, laptop)
+  await page.getByLabel('本机位置', { exact: true }).selectOption({ label: '添加文件夹…' })
+  const left = page.locator('.pane.local'),
+    right = page.locator('.pane.remote')
+  await expect(left.getByRole('row', { name: /README\.md/ })).toBeVisible()
+  // 客厅主机 sorts first and shares nothing.
+  await expect(right).toContainText('客厅主机 还没有共享文件夹给你')
+  await right.getByLabel('设备', { exact: true }).selectOption(clients[0].profile.id)
+  await expect(right.getByRole('row', { name: /stale\.txt/ })).toBeVisible()
+  await expect(right.getByLabel('共享文件夹', { exact: true })).toHaveValue(share.id)
+  // Folders first, then files, by name.
+  assert.deepEqual(await left.locator('.file-rows .file-name span:last-child').allTextContents(), [
+    'assets',
+    'docs',
+    'node_modules',
+    'src',
+    'README.md'
+  ])
+
+  await left.getByRole('row', { name: /assets/ }).click()
+  await page.getByRole('button', { name: '上传', exact: true }).click()
+  await settled()
+  await expect(right.getByRole('row', { name: /assets/ })).toBeVisible()
+  assert.equal(await read(study, 'assets/logo.svg'), await read(laptop, 'assets/logo.svg'))
+  await right.getByRole('row', { name: /design\.fig/ }).dblclick()
+  await settled()
+  await expect(left.getByRole('row', { name: /design\.fig/ })).toBeVisible()
+  assert.equal(await read(laptop, 'design.fig'), 'a design file kept on the study PC\n')
+  await right.getByRole('row', { name: /src/ }).dblclick()
+  await expect(right.locator('.crumbs')).toContainText('src')
+  await expect(right.getByRole('row', { name: /main\.ts/ })).toBeVisible()
+  await right.getByRole('button', { name: '上一级', exact: true }).click()
+  await expect(right.getByRole('row', { name: /stale\.txt/ })).toBeVisible()
+  await expect(page.locator('.jobs-dock.open .job')).toHaveCount(2)
+  await settle()
+  await page.evaluate(() => document.fonts.ready)
+  if (!packaged) await page.screenshot({ path: 'docs/assets/files.png' })
+  console.log('PASS: two-pane browsing of a shared folder, upload, download and the job queue')
+
+  await page.getByRole('button', { name: '设为同步', exact: true }).click()
+  const pairDialog = page.getByRole('dialog')
+  await expect(pairDialog.getByLabel('名称', { exact: true })).toHaveValue('code')
+  await expect(pairDialog.locator('.path-picker code')).toHaveText(laptop)
+  await pairDialog.getByRole('button', { name: '保存', exact: true }).click()
+  await expect(pairDialog).toHaveCount(0)
+  const card = page.locator('.pair-card').filter({ hasText: 'code' })
+  await expect(card).toContainText('尚未同步')
+  await card.getByRole('button', { name: '同步到 书房工作站', exact: true }).click()
+  // The first sync replaces README.md and src/main.ts and deletes stale.txt there: asked first.
+  const review = page.getByRole('dialog', { name: '确认同步' })
+  await expect(review).toBeVisible()
+  const listed = await review
+    .locator('.change-list li')
+    .evaluateAll((rows) =>
+      rows.map(
+        (row) =>
+          `${row.querySelector('.change-kind')?.textContent} ${row.querySelector('.change-path')?.textContent}`
+      )
+    )
+  assert.deepEqual(
+    listed.sort(),
+    [
+      '删除 stale.txt',
+      '新增 docs/notes.md',
+      '新增 src/util.ts',
+      '新建 docs',
+      '更新 README.md',
+      '更新 src/main.ts'
+    ].sort()
+  )
+  await expect(review).toContainText('第一次同步')
+  await expect(review.locator('.notice.warning')).toHaveCount(0)
+  await settle()
+  if (!packaged) await page.screenshot({ path: 'docs/assets/sync-review.png' })
+  await review.getByRole('button', { name: '继续同步', exact: true }).click()
+  await settled()
+  const tree = async (root: string) =>
+    (await readdir(root, { recursive: true, withFileTypes: true }))
+      .filter((entry) => entry.isFile())
+      .map((entry) => relative(root, join(entry.parentPath, entry.name)).split(sep).join('/'))
+      .filter((path) => !path.startsWith('node_modules/'))
+      .sort()
+  assert.deepEqual(await tree(study), await tree(laptop))
+  for (const path of await tree(laptop)) assert.equal(await read(study, path), await read(laptop, path), path)
+  await expect(card).toContainText('上次同步')
+  console.log('PASS: first sync asks before replacing and deleting, then mirrors the folder')
+
+  // Edit on the laptop, then one click sends only the changes, deletions included.
+  await put(laptop, 'src/main.ts', 'export const answer = 43\n')
+  await put(laptop, 'src/new.ts', 'export const fresh = true\n')
+  await rm(join(laptop, 'docs/notes.md'))
+  await card.getByRole('button', { name: '同步到 书房工作站', exact: true }).click()
+  await settled()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  assert.equal(await read(study, 'src/main.ts'), 'export const answer = 43\n')
+  assert.equal(await read(study, 'src/new.ts'), 'export const fresh = true\n')
+  await assert.rejects(read(study, 'docs/notes.md'))
+  await expect(card).toContainText('复制 2 个文件，删除 1 项')
+
+  // Edit on the study PC, switch the direction and the laptop catches up.
+  await put(study, 'README.md', '# code\nEdited on the study PC.\n')
+  await put(study, 'src/extra.ts', 'export const extra = 1\n')
+  await card.getByRole('radio', { name: '书房工作站 → 本机', exact: true }).click()
+  await card.getByRole('button', { name: '同步到本机', exact: true }).click()
+  await settled()
+  assert.equal(await read(laptop, 'README.md'), '# code\nEdited on the study PC.\n')
+  assert.equal(await read(laptop, 'src/extra.ts'), 'export const extra = 1\n')
+  assert.deepEqual(await tree(laptop), await tree(study))
+  assert.equal((await files()).pairs[0].direction, 'pull')
+  await card.getByRole('radio', { name: '本机 → 书房工作站', exact: true }).click()
+  await page.getByRole('button', { name: '清除已结束', exact: true }).click()
+  await settle()
+  if (!packaged) await page.screenshot({ path: 'docs/assets/sync.png' })
+  console.log('PASS: one-click sync sends edits and deletions, and the other direction pulls them back')
+
+  await page.getByRole('button', { name: '共享设置', exact: true }).click()
+  await expect(page.getByRole('dialog')).toContainText('还没有共享文件夹')
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: '会话', exact: true }).click()
 
   assert.deepEqual(errors, [], 'No renderer exceptions')
   await writeFile(

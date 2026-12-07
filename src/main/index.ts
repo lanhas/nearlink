@@ -136,8 +136,8 @@ function backgroundHint(): void {
   node.store.setSetting('background-hint', '1')
   if (!Notification.isSupported()) return
   new Notification({
-    title: '邻线仍在后台运行',
-    body: '关闭窗口后仍会接收消息和文件。再次打开邻线即可回到窗口；完全退出请使用托盘菜单或 Ctrl+Q。',
+    title: 'Nearlink 仍在后台运行',
+    body: '关闭窗口后仍会接收消息和文件。再次打开 Nearlink 即可回到窗口；完全退出请使用托盘菜单或 Ctrl+Q。',
     icon: iconPath,
     silent: true
   }).show()
@@ -178,7 +178,7 @@ async function start(): Promise<void> {
   }
   Menu.setApplicationMenu(applicationMenu(actions))
   app.setAboutPanelOptions({
-    applicationName: 'Nearlink 邻线',
+    applicationName: 'Nearlink',
     applicationVersion: app.getVersion(),
     copyright: 'MIT License',
     website: 'https://github.com/lanhas/nearlink',

@@ -56,7 +56,10 @@ export function FileCard({
   const showProgress = active || peersReceiving || (incoming && (file.state === 'paused' || file.queued))
   const { tone } = fileKind(file.mime, file.name)
   return (
-    <div className={'attachment' + (compact ? ' compact' : '') + (image && !compact ? ' has-image' : '')}>
+    <div
+      className={'attachment' + (compact ? ' compact' : '') + (image && !compact ? ' has-image' : '')}
+      data-file={file.id}
+    >
       {image && !compact && preview && (
         <button className="image-preview" aria-label={'预览 ' + file.name} onClick={() => preview(file)}>
           <img

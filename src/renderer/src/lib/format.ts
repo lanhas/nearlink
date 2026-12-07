@@ -51,3 +51,16 @@ export const platformName = (platform: Platform | string): string =>
   platform === 'darwin' ? 'macOS' : platform === 'win32' ? 'Windows' : 'Linux'
 
 export const modifierKey = (platform: Platform): string => (platform === 'darwin' ? '⌘' : 'Ctrl')
+
+const pad = (n: number): string => String(n).padStart(2, '0')
+/** A file's modification time: 今天 14:03, or 2026/03/08 14:03. */
+export function stamp(ms: number): string {
+  if (!ms) return ''
+  if (daysAgo(ms) === 0) return `今天 ${time(ms)}`
+  const date = new Date(ms)
+  return `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${time(ms)}`
+}
+
+/** Where a device puts deleted files. */
+export const trashName = (platform: Platform | string): string =>
+  platform === 'darwin' ? '废纸篓' : '回收站'

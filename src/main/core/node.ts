@@ -5,7 +5,7 @@ import type { TLSSocket } from 'node:tls'
 import { hostname, userInfo } from 'node:os'
 import { createReadStream, createWriteStream } from 'node:fs'
 import { mkdir, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -695,10 +695,11 @@ export class LanNode extends EventEmitter implements Transport {
       this.store.updateTransfer(file.id, { state: 'cancelled' })
       await this.pauseFile(file.id)
     }
-    const orphaned = this.store.deleteMessage(id)
     const downloads = join(this.options.dataDir, 'downloads')
+    // Only copies this device received are removed: a file sent from elsewhere is the user's own.
+    const released = this.store.deleteMessage(id).filter((path) => dirname(path) === downloads)
     await Promise.allSettled([
-      ...orphaned.map((path) => rm(path, { force: true })),
+      ...released.map((path) => rm(path, { force: true })),
       ...files.map((file) => rm(join(downloads, `${file.id}-${safeName(file.name)}.part`), { force: true }))
     ])
     this.changed()

@@ -15,9 +15,12 @@ import {
   writeFile
 } from 'node:fs/promises'
 import https from 'node:https'
+import type { IncomingMessage } from 'node:http'
+import { Readable } from 'node:stream'
 import { tmpdir } from 'node:os'
 import { basename, join, relative } from 'node:path'
 import { LanNode } from '../src/main/core/node'
+import { remoteShares } from '../src/main/core/remote'
 import { plan, needsReview } from '../src/main/core/sync'
 import {
   DEFAULT_EXCLUDES,
@@ -560,4 +563,12 @@ test('a device that loses access is refused at once', async () => {
   await assert.rejects(a.jobs.listing(there), /没有访问/)
   b.shares.remove(shareId)
   assert.deepEqual(await a.jobs.shares(b.profile.id), [])
+})
+
+test('a device whose version predates file sharing is reported as such', async () => {
+  // Nearlink 0.2 answers routes it does not know with 404 and this body.
+  const response = Object.assign(Readable.from([JSON.stringify({ error: '未知请求。' })]), {
+    statusCode: 404
+  }) as unknown as IncomingMessage
+  await assert.rejects(remoteShares({ shareRequest: async () => response }, 'a'.repeat(64)), /版本较旧/)
 })

@@ -55,7 +55,12 @@ const MESSAGES: Record<string, string> = {
   EISDIR: '这是一个文件夹。',
   ENOTDIR: '路径中有一项不是文件夹。',
   EMFILE: '打开的文件过多，请稍后重试。',
-  EIO: '磁盘读写出错。'
+  EIO: '磁盘读写出错。',
+  ECONNREFUSED: '连不上对方设备，请确认它已打开 Nearlink。',
+  ECONNRESET: '与对方设备的连接断开了。',
+  ETIMEDOUT: '连接对方设备超时。',
+  EHOSTUNREACH: '找不到对方设备，请确认两台设备在同一网络中。',
+  ENETUNREACH: '网络不可用，请检查网络连接。'
 }
 export function fileMessage(error: unknown): string {
   if (error instanceof FileError) return error.message

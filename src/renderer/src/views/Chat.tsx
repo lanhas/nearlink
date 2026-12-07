@@ -1,14 +1,23 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, Hash, PanelRight, Search, Users } from 'lucide-react'
-import type { Conversation, DraftFile, Snapshot, Transfer } from '../../../shared/types'
+import {
+  IMAGE_TYPES,
+  type Conversation,
+  type DraftFile,
+  type MenuItem,
+  type Message,
+  type Snapshot,
+  type Transfer
+} from '../../../shared/types'
 import { api } from '../lib/api'
 import { lastSeen, platformName } from '../lib/format'
 import type { useConversation } from '../hooks/data'
 import { Avatar, Loading, Mark } from '../components/ui'
 import type { FileAction } from '../components/FileCard'
-import { MessageList } from './MessageList'
-import { Composer, EMPTY_DRAFT, type Draft } from './Composer'
+import { MessageList, type MessageTarget } from './MessageList'
+import { Composer, EMPTY_DRAFT, pastedKind, type Draft } from './Composer'
 import { DetailsPanel } from './Details'
+import { ForwardModal } from '../modals/Dialogs'
 
 export function ChatView({
   snapshot,
@@ -41,7 +50,7 @@ export function ChatView({
   notify: (message: string, tone?: 'info' | 'success' | 'error') => void
   fail: (error: unknown) => void
 }) {
-  const { view, loadOlder, backToLatest } = history
+  const { view, loadOlder, backToLatest, remove } = history
   const id = conversation.id
   const scroller = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
@@ -50,6 +59,7 @@ export function ChatView({
   const restore = useRef<{ height: number; top: number } | null>(null)
   const [away, setAway] = useState(false)
   const [sending, setSending] = useState('')
+  const [forwarding, setForwarding] = useState<Message | null>(null)
 
   const peers = useMemo(() => new Map(snapshot.peers.map((p) => [p.id, p])), [snapshot.peers])
   const recent = useMemo(() => new Map(snapshot.transfers.map((f) => [f.id, f])), [snapshot.transfers])
@@ -134,6 +144,95 @@ export function ChatView({
     [notify, fail]
   )
   const openLink = useCallback((url: string) => void api.openExternal(url).catch(fail), [fail])
+  const pasteFiles = useCallback(
+    (files: File[]) =>
+      void api
+        .pasteFiles(files)
+        .then((list) => (list.length ? addFiles(id, list) : notify('无法读取复制的文件。', 'error')))
+        .catch(fail),
+    [id, addFiles, notify, fail]
+  )
+  const pasteImage = useCallback(
+    () =>
+      void api
+        .pasteImage()
+        .then((file) => file && addFiles(id, [file]))
+        .catch(fail),
+    [id, addFiles, fail]
+  )
+  // Files copied in a file manager can be pasted anywhere in the conversation, not only in the box.
+  useEffect(() => {
+    if (!visible) return
+    const paste = (event: ClipboardEvent) => {
+      const target = event.target as HTMLElement | null
+      if (
+        event.defaultPrevented ||
+        !event.clipboardData ||
+        target?.closest('input, textarea, [contenteditable]')
+      )
+        return
+      const kind = pastedKind(event.clipboardData)
+      if (!kind) return
+      event.preventDefault()
+      if (kind === 'files') pasteFiles(Array.from(event.clipboardData.files))
+      else pasteImage()
+    }
+    document.addEventListener('paste', paste)
+    return () => document.removeEventListener('paste', paste)
+  }, [visible, pasteFiles, pasteImage])
+
+  const menu = useCallback(
+    async (message: Message, target: MessageTarget) => {
+      const file = target.file ? fileFor(target.file) : undefined
+      const items: MenuItem[] = []
+      if (target.selection) items.push({ id: 'copy-selection', label: '复制选中的文字' })
+      if (message.text) items.push({ id: 'copy', label: target.selection ? '复制全部文字' : '复制' })
+      if (target.link)
+        items.push({ id: 'open-link', label: '打开链接' }, { id: 'copy-link', label: '复制链接' })
+      if (file) {
+        if (items.length) items.push({ type: 'separator' })
+        if (file.state === 'complete') {
+          items.push({ id: 'open-file', label: '打开' })
+          if (IMAGE_TYPES.has(file.mime)) items.push({ id: 'copy-image', label: '复制图片' })
+          items.push(
+            { id: 'reveal', label: api.platform === 'darwin' ? '在访达中显示' : '在文件夹中显示' },
+            { id: 'save-as', label: '另存为…' }
+          )
+        } else if (file.state === 'transferring' || file.queued)
+          items.push({ id: 'pause', label: '暂停接收' })
+        else if (file.direction === 'receive')
+          items.push({ id: 'receive', label: file.progress ? '继续接收' : '接收文件' })
+      }
+      // Attachments still being received cannot be passed on yet.
+      const ready = message.attachments.every((a) => fileFor(a.id)?.state === 'complete')
+      if (items.length) items.push({ type: 'separator' })
+      items.push(
+        { id: 'forward', label: ready ? '转发…' : '转发…（接收附件后可用）', enabled: ready },
+        { type: 'separator' },
+        { id: 'delete', label: '删除' }
+      )
+      const choice = await api.menu(items)
+      const done = (notice: string) => () => notify(notice, 'success')
+      if (choice === 'copy-selection') copy(target.selection)
+      else if (choice === 'copy') copy(message.text)
+      else if (choice === 'open-link' && target.link) openLink(target.link)
+      else if (choice === 'copy-link' && target.link) copy(target.link, '链接已复制')
+      else if (choice === 'open-file' && file) void api.openFile(file.id).catch(fail)
+      else if (choice === 'copy-image' && file)
+        void api.copyImage(file.id).then(done('图片已复制')).catch(fail)
+      else if (choice === 'reveal' && file) action('reveal', file.id)
+      else if (choice === 'save-as' && file) action('saveAs', file.id)
+      else if (choice === 'pause' && file) action('pause', file.id)
+      else if (choice === 'receive' && file) action('receive', file.id)
+      else if (choice === 'forward') setForwarding(message)
+      else if (choice === 'delete')
+        void api
+          .deleteMessage(message.id)
+          .then((deleted) => deleted && remove(message.id))
+          .catch(fail)
+    },
+    [fileFor, copy, openLink, action, notify, fail, remove]
+  )
 
   const shared = useMemo(
     () =>
@@ -249,7 +348,7 @@ export function ChatView({
                   highlight={view.highlight}
                   action={action}
                   preview={preview}
-                  copy={copy}
+                  menu={menu}
                   openLink={openLink}
                 />
               )}
@@ -286,15 +385,23 @@ export function ChatView({
             setDraft(id, { files: draft.files.filter((f) => f.token !== file.token) })
             void api.discardFiles([file.token])
           }}
-          onPasteImage={() => {
-            void api
-              .pasteImage()
-              .then((file) => file && addFiles(id, [file]))
-              .catch(fail)
-          }}
+          onPasteFiles={pasteFiles}
+          onPasteImage={pasteImage}
           onSend={() => void send()}
         />
       </main>
+      {forwarding && (
+        <ForwardModal
+          snapshot={snapshot}
+          message={forwarding}
+          close={() => setForwarding(null)}
+          fail={fail}
+          done={(target) => {
+            setForwarding(null)
+            notify(`已转发到「${target.title}」`, 'success')
+          }}
+        />
+      )}
       {details && (
         <DetailsPanel
           snapshot={snapshot}

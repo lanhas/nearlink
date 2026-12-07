@@ -89,6 +89,11 @@ export interface ChunkWrite {
 /** Folders another device shares with this one. */
 export async function remoteShares(transport: Transport, peerId: string): Promise<RemoteShare[]> {
   const response = await transport.shareRequest(peerId, 'roots', {})
+  // Versions before 0.3.0 answer every share request as an unknown route.
+  if (response.statusCode === 404) {
+    response.resume()
+    throw new RemoteError('对方的 Nearlink 版本较旧，还不支持文件共享。请先在对方设备上更新到最新版本。', 404)
+  }
   await accepted(response)
   const data = (await jsonBody(response)) as { shares?: RemoteShare[] }
   return (data.shares ?? [])

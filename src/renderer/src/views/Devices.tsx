@@ -16,14 +16,14 @@ function FirewallHelp({ platform, port }: { platform: Platform; port: number }) 
         </li>
         {platform === 'linux' && (
           <li>
-            Ubuntu 默认不启用防火墙。如果启用了 ufw，请放行邻线使用的端口：
+            Ubuntu 默认不启用防火墙。如果启用了 ufw，请放行 Nearlink 使用的端口：
             <code className="command">
               sudo ufw allow {DISCOVERY_PORT}/udp && sudo ufw allow {port}/tcp
             </code>
           </li>
         )}
         {platform === 'win32' && <li>首次启动时 Windows 会询问网络访问权限，请允许「专用网络」。</li>}
-        {platform === 'darwin' && <li>请在「系统设置 → 隐私与安全性 → 本地网络」中允许邻线。</li>}
+        {platform === 'darwin' && <li>请在「系统设置 → 隐私与安全性 → 本地网络」中允许 Nearlink。</li>}
         <li>自动发现不可用时，在对方的「设备」页面复制连接地址，然后选择「通过地址连接」。</li>
       </ul>
     </details>
@@ -152,7 +152,7 @@ export function DevicesView({
         )}
         {!peers.length && (
           <Empty icon={<Wifi size={30} />} title="还没有发现附近设备">
-            在同一局域网的其他电脑上安装并打开邻线，设备会自动出现在这里。
+            在同一局域网的其他电脑上安装并打开 Nearlink，设备会自动出现在这里。
           </Empty>
         )}
         <FirewallHelp platform={snapshot.profile.platform} port={snapshot.port} />

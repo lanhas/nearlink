@@ -33,15 +33,6 @@
   color: var(--text);
   font-weight: 600;
 }
-.titlebar-brand span::before {
-  content: '';
-  display: inline-block;
-  width: 1px;
-  height: 11px;
-  margin-right: 8px;
-  vertical-align: -1px;
-  background: var(--line-strong);
-}
 .workspace {
   position: relative;
   flex: 1;
@@ -612,29 +603,6 @@
 }
 .delivery.pending {
   color: var(--warning);
-}
-.message-tools {
-  position: absolute;
-  top: -14px;
-  right: 20px;
-  display: flex;
-  padding: 2px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--raised);
-  box-shadow: var(--shadow-sm);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.12s;
-}
-.message-row:hover .message-tools,
-.message-tools:focus-within {
-  opacity: 1;
-  pointer-events: auto;
-}
-.message-tools .icon-button {
-  width: 28px;
-  height: 26px;
 }
 .latest-button {
   position: absolute;

@@ -14,7 +14,7 @@ export function linuxAutostartEntry(executable: string): string {
     'Type=Application',
     'Version=1.0',
     'Name=Nearlink',
-    'Name[zh_CN]=Nearlink 邻线',
+    'Name[zh_CN]=Nearlink',
     'Comment=Receive LAN messages and files in the background',
     'Comment[zh_CN]=在后台接收局域网消息与文件',
     `Exec=${desktopExecArgument(executable)} ${HIDDEN_FLAG}`,

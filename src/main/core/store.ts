@@ -478,22 +478,26 @@ export class Store {
   }
   /**
    * Deletes a message on this device with its transfers, receipts and undelivered copies.
-   * Returns received files that no other message still sends, for the caller to remove.
+   * Returns the files it referred to that no other message still uses.
    */
   deleteMessage(id: string): string[] {
-    const orphaned: string[] = []
+    const released: string[] = []
     this.transaction(() => {
+      const paths = new Set<string>()
       for (const row of this.sql(
-        `SELECT local_path FROM transfers t WHERE message_id=? AND direction='receive' AND local_path!=''
-          AND NOT EXISTS (SELECT 1 FROM transfers o WHERE o.source_path=t.local_path AND o.message_id!=t.message_id)`
-      ).all(id) as Row[])
-        orphaned.push(row.local_path as string)
+        'SELECT direction, source_path, local_path FROM transfers WHERE message_id=?'
+      ).all(id) as Row[]) {
+        const path = (row.direction === 'receive' ? row.local_path : row.source_path) as string
+        if (path) paths.add(path)
+      }
       this.sql('DELETE FROM receipts WHERE file_id IN (SELECT id FROM transfers WHERE message_id=?)').run(id)
       this.sql('DELETE FROM transfers WHERE message_id=?').run(id)
       this.sql('DELETE FROM deliveries WHERE message_id=?').run(id)
       this.sql('DELETE FROM messages WHERE id=?').run(id)
+      const used = this.sql('SELECT 1 FROM transfers WHERE source_path=? OR local_path=? LIMIT 1')
+      for (const path of paths) if (!used.get(path, path)) released.push(path)
     })
-    return orphaned
+    return released
   }
   /** Folders this device shares, oldest first. */
   shares(): Share[] {
