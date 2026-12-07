@@ -1,15 +1,19 @@
 import {
   app,
   clipboard,
+  ClipboardItem,
   dialog,
   ipcMain,
+  Menu,
   nativeImage,
   shell,
   type BrowserWindow,
-  type IpcMainInvokeEvent
+  type IpcMainInvokeEvent,
+  type MenuItemConstructorOptions
 } from 'electron'
 import { copyFile, mkdir, stat, writeFile } from 'node:fs/promises'
-import { basename, join, resolve } from 'node:path'
+import { basename, isAbsolute, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import type { DraftFile, ProfileUpdate, Snapshot } from '../shared/types'
@@ -49,6 +53,61 @@ export function avatarDataUrl(image: Electron.NativeImage): string {
   // Photos compress poorly as PNG; JPEG keeps them within the profile size limit.
   return png.length <= AVATAR_LIMIT ? png : `data:image/jpeg;base64,${square.toJPEG(86).toString('base64')}`
 }
+
+/**
+ * Files copied in Finder, Explorer or a Linux file manager. Electron maps the native file list
+ * of each system to text/uri-list; the renderer gets them with the paste event too, but without
+ * paths on some systems.
+ */
+export async function clipboardPaths(): Promise<string[]> {
+  const paths: string[] = []
+  try {
+    for (const item of await clipboard.read()) {
+      if (!item.types.includes('text/uri-list')) continue
+      for (const line of (await (await item.getType('text/uri-list')).text()).split(/\r?\n/)) {
+        if (!line.startsWith('file://')) continue
+        try {
+          const path = fileURLToPath(line.trim())
+          if (isAbsolute(path) && !paths.includes(path)) paths.push(path)
+        } catch {
+          /* Not a local file. */
+        }
+      }
+    }
+  } catch {
+    /* Nothing readable on the clipboard. */
+  }
+  return paths.slice(0, 32)
+}
+
+const peerId = z.string().regex(/^[a-f0-9]{64}$/)
+const relativePath = z.string().max(4096)
+const localLocation = z.object({ side: z.literal('local'), root: z.string().max(100), path: relativePath })
+const fileLocation = z.discriminatedUnion('side', [
+  localLocation,
+  z.object({ side: z.literal('remote'), peer: peerId, share: z.uuid(), path: relativePath })
+])
+const fileName = z.string().min(1).max(255)
+const grants = z.record(peerId, z.enum(['read', 'write'])).refine((value) => Object.keys(value).length <= 64)
+const pairSchema = z.object({
+  id: z.uuid().optional(),
+  name: z.string().max(80),
+  local: z.object({ root: z.string().max(100), path: relativePath }).optional(),
+  peerId,
+  share: z.uuid(),
+  shareName: z.string().max(80),
+  remotePath: relativePath,
+  direction: z.enum(['push', 'pull']),
+  excludes: z.array(z.string().max(300)).max(300)
+})
+const menuSchema = z
+  .array(
+    z.union([
+      z.object({ type: z.literal('separator') }),
+      z.object({ id: z.string().max(100), label: z.string().max(100), enabled: z.boolean().optional() })
+    ])
+  )
+  .max(40)
 
 export function wireIPC(context: IpcContext): void {
   // Capability tokens for files the user picked, dropped or pasted. The renderer never
@@ -165,6 +224,7 @@ export function wireIPC(context: IpcContext): void {
     await writeFile(path, png, { mode: 0o600 })
     return (await registerFiles([path]))[0]
   })
+  handle('paste-files', async () => registerFiles(await clipboardPaths()))
   handle('discard-files', (tokens: string[]) => {
     for (const token of z.array(z.uuid()).max(128).parse(tokens)) drafts.delete(token)
   })
@@ -208,6 +268,136 @@ export function wireIPC(context: IpcContext): void {
     if (!result.canceled && result.filePath && resolve(result.filePath) !== resolve(path))
       await copyFile(path, result.filePath)
   })
+  handle('open-file', async (id: string) => {
+    const path = transferPath(node().store, fileId.parse(id))
+    if (!path) throw new Error('文件尚未接收完成。')
+    const error = await shell.openPath(path)
+    if (error) throw new Error(error)
+  })
+  handle('copy-image', (id: string) => {
+    const path = transferPath(node().store, fileId.parse(id))
+    const image = path ? nativeImage.createFromPath(path) : undefined
+    if (!image || image.isEmpty()) throw new Error('无法读取这张图片。')
+    const png = image.toPNG()
+    return clipboard.write([
+      new ClipboardItem({ 'image/png': new Blob([new Uint8Array(png)], { type: 'image/png' }) })
+    ])
+  })
+  handle('forward', (messageId: string, conversationId: string) =>
+    node().forward(z.uuid().parse(messageId), idSchema.parse(conversationId))
+  )
+  handle('delete-message', async (messageId: string) => {
+    const id = z.uuid().parse(messageId)
+    const window = context.window()
+    const options = {
+      type: 'warning' as const,
+      buttons: ['删除', '取消'],
+      defaultId: 1,
+      cancelId: 1,
+      message: '删除这条消息？',
+      detail: '只从这台设备上删除，收到的附件也会一并删除。其他设备上的记录不受影响。'
+    }
+    const { response } = window
+      ? await dialog.showMessageBox(window, options)
+      : await dialog.showMessageBox(options)
+    if (response !== 0) return false
+    await node().deleteMessage(id)
+    return true
+  })
+  handle('menu', (items: unknown) => {
+    const list = menuSchema.parse(items)
+    const window = context.window()
+    if (!window || !list.length) return null
+    return new Promise<string | null>((resolve) => {
+      let chosen: string | null = null
+      const template = list.map((item): MenuItemConstructorOptions =>
+        'type' in item
+          ? { type: 'separator' }
+          : {
+              label: item.label,
+              enabled: item.enabled !== false,
+              click: () => {
+                chosen = item.id
+                resolve(item.id)
+              }
+            }
+      )
+      // Some systems report the closed menu before the click.
+      Menu.buildFromTemplate(template).popup({
+        window,
+        callback: () => setTimeout(() => resolve(chosen), 60)
+      })
+    })
+  })
+
+  const jobs = () => node().jobs
+  const chooseFolder = async (title: string): Promise<string | null> => {
+    const window = context.window()
+    const options = { title, properties: ['openDirectory' as const, 'createDirectory' as const] }
+    const result = window
+      ? await dialog.showOpenDialog(window, options)
+      : await dialog.showOpenDialog(options)
+    return result.canceled || !result.filePaths[0] ? null : result.filePaths[0]
+  }
+  handle('files-state', () => node().filesState())
+  handle('files-list', (location: unknown) => jobs().listing(fileLocation.parse(location)))
+  handle('files-shares', (peer: string) => jobs().shares(peerId.parse(peer)))
+  handle('files-add-root', async () => {
+    const folder = await chooseFolder('选择本机文件夹')
+    return folder ? jobs().addRoot(folder) : null
+  })
+  handle('files-remove-root', (id: string) => jobs().removeRoot(z.string().max(100).parse(id)))
+  handle('files-mkdir', (location: unknown, name: string) =>
+    jobs().mkdir(fileLocation.parse(location), fileName.parse(name))
+  )
+  handle('files-rename', (location: unknown, from: string, to: string) =>
+    jobs().rename(fileLocation.parse(location), fileName.parse(from), fileName.parse(to))
+  )
+  handle('files-remove', (location: unknown, names: string[]) =>
+    jobs().remove(fileLocation.parse(location), z.array(fileName).min(1).max(1000).parse(names))
+  )
+  handle('files-transfer', (from: unknown, names: string[], to: unknown) =>
+    jobs().transfer(
+      fileLocation.parse(from),
+      z.array(fileName).min(1).max(1000).parse(names),
+      fileLocation.parse(to)
+    )
+  )
+  handle('files-open', async (location: unknown, name: string) => {
+    const path = await (await jobs().local(localLocation.parse(location))).locate(fileName.parse(name))
+    const error = await shell.openPath(path)
+    if (error) throw new Error(error)
+  })
+  handle('files-reveal', async (location: unknown, name: string) => {
+    shell.showItemInFolder(
+      await (await jobs().local(localLocation.parse(location))).locate(fileName.parse(name))
+    )
+  })
+  handle('files-add-share', async () => {
+    const folder = await chooseFolder('选择要共享的文件夹')
+    return folder ? node().shares.add(folder) : null
+  })
+  handle('files-update-share', (id: string, patch: unknown) =>
+    node().shares.update(
+      z.uuid().parse(id),
+      z.object({ name: z.string().max(80).optional(), grants: grants.optional() }).parse(patch)
+    )
+  )
+  handle('files-remove-share', (id: string) => node().shares.remove(z.uuid().parse(id)))
+  handle('files-reveal-share', async (id: string) => {
+    const share = node().shares.find(z.uuid().parse(id))
+    if (!share) throw new Error('共享文件夹不存在。')
+    const error = await shell.openPath(share.path)
+    if (error) throw new Error(error)
+  })
+  handle('files-save-pair', (pair: unknown) => jobs().savePair(pairSchema.parse(pair)))
+  handle('files-remove-pair', (id: string) => jobs().removePair(z.uuid().parse(id)))
+  handle('files-sync', (id: string, direction: string) =>
+    jobs().sync(z.uuid().parse(id), z.enum(['push', 'pull']).parse(direction))
+  )
+  handle('files-confirm', (id: string) => jobs().confirm(z.uuid().parse(id)))
+  handle('files-cancel', (id: string) => jobs().cancel(z.uuid().parse(id)))
+  handle('files-clear', () => jobs().clear())
   handle('open-data', () => {
     void shell.openPath(app.getPath('userData'))
   })

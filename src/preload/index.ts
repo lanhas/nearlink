@@ -8,7 +8,34 @@ function subscribe<T extends unknown[]>(channel: string, listener: (...args: T) 
   return () => ipcRenderer.removeListener(`nearlink:${channel}`, handler)
 }
 
+const pathOf = (file: File): string => webUtils.getPathForFile(file)
+
 const api: NearlinkAPI = {
+  files: {
+    state: () => invoke('files-state'),
+    onChange: (listener) => subscribe('files-changed', listener),
+    list: (location) => invoke('files-list', location),
+    shares: (peerId) => invoke('files-shares', peerId),
+    addRoot: () => invoke('files-add-root'),
+    removeRoot: (id) => invoke('files-remove-root', id),
+    mkdir: (location, name) => invoke('files-mkdir', location, name),
+    rename: (location, from, to) => invoke('files-rename', location, from, to),
+    remove: (location, names) => invoke('files-remove', location, names),
+    transfer: (from, names, to) => invoke('files-transfer', from, names, to),
+    open: (location, name) => invoke('files-open', location, name),
+    reveal: (location, name) => invoke('files-reveal', location, name),
+    addShare: () => invoke('files-add-share'),
+    updateShare: (id, patch) => invoke('files-update-share', id, patch),
+    removeShare: (id) => invoke('files-remove-share', id),
+    revealShare: (id) => invoke('files-reveal-share', id),
+    savePair: (pair) => invoke('files-save-pair', pair),
+    removePair: (id) => invoke('files-remove-pair', id),
+    sync: (id, direction) => invoke('files-sync', id, direction),
+    confirm: (id) => invoke('files-confirm', id),
+    cancel: (id) => invoke('files-cancel', id),
+    clearJobs: () => invoke('files-clear')
+  },
+  menu: (items) => invoke('menu', items),
   updateState: () => invoke('update-state'),
   checkUpdate: () => invoke('update-check'),
   downloadUpdate: () => invoke('update-download'),
@@ -27,8 +54,13 @@ const api: NearlinkAPI = {
   setPreferences: (preferences) => invoke('preferences', preferences),
   chooseAvatar: () => invoke('avatar'),
   chooseFiles: () => invoke('choose-files'),
-  dropFiles: (files) =>
-    invoke('drop-files', files.map((file) => webUtils.getPathForFile(file)).filter(Boolean)),
+  dropFiles: (files) => invoke('drop-files', files.map(pathOf).filter(Boolean)),
+  pastedFiles: (files) => files.some((file) => pathOf(file) !== ''),
+  // Without paths in the paste event, the main process reads the copied files itself.
+  pasteFiles: (files) => {
+    const paths = files.map(pathOf).filter(Boolean)
+    return paths.length ? invoke('drop-files', paths) : invoke('paste-files')
+  },
   pasteImage: () => invoke('paste-image'),
   discardFiles: (tokens) => invoke('discard-files', tokens),
   copy: (text) => invoke('copy', text),
@@ -39,6 +71,10 @@ const api: NearlinkAPI = {
   cancel: (id) => invoke('cancel', id),
   reveal: (id) => invoke('reveal', id),
   saveAs: (id) => invoke('save-as', id),
+  openFile: (id) => invoke('open-file', id),
+  copyImage: (id) => invoke('copy-image', id),
+  forward: (messageId, conversationId) => invoke('forward', messageId, conversationId),
+  deleteMessage: (messageId) => invoke('delete-message', messageId),
   openData: () => invoke('open-data'),
   search: (query) => invoke('search', query),
   onChange: (listener) => subscribe('changed', listener),

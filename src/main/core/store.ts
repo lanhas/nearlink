@@ -12,6 +12,8 @@ import {
   type Profile,
   type Receipt,
   type SearchResult,
+  type Share,
+  type SyncPair,
   type Transfer,
   type TransferStats
 } from '../../shared/types'
@@ -25,7 +27,15 @@ export interface Delivery {
 }
 /** A peer stays online while its hellos keep arriving; the node re-checks every 5 seconds. */
 export const ONLINE_WINDOW = 16_000
-const SCHEMA_VERSION = 2
+const SCHEMA_VERSION = 3
+/** Sizes and modification times of a file on both sides right after it was last synced. */
+export interface Base {
+  size: number
+  local: number
+  remote: number
+}
+/** A sync pair as stored; `synced` is set once a baseline exists, even an empty one. */
+export type StoredPair = SyncPair & { synced?: boolean }
 
 export const directId = (a: string, b: string): string =>
   `dm:${createHash('sha256').update([a, b].sort().join(':')).digest('hex')}`
@@ -66,6 +76,9 @@ export class Store {
       CREATE TABLE IF NOT EXISTS transfers (id TEXT PRIMARY KEY, metadata TEXT NOT NULL, message_id TEXT NOT NULL REFERENCES messages(id), sender_id TEXT NOT NULL, direction TEXT NOT NULL, state TEXT NOT NULL, progress INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', local_path TEXT NOT NULL DEFAULT '', source_path TEXT NOT NULL DEFAULT '');
       CREATE INDEX IF NOT EXISTS transfers_message ON transfers(message_id);
       CREATE TABLE IF NOT EXISTS receipts (file_id TEXT NOT NULL, peer_id TEXT NOT NULL, state TEXT NOT NULL, progress INTEGER NOT NULL, PRIMARY KEY(file_id,peer_id));
+      CREATE TABLE IF NOT EXISTS shares (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS sync_pairs (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS sync_baseline (pair_id TEXT NOT NULL, key TEXT NOT NULL, size INTEGER NOT NULL, local REAL NOT NULL, remote REAL NOT NULL, PRIMARY KEY(pair_id,key));
       PRAGMA user_version=${SCHEMA_VERSION};
       UPDATE transfers SET state='paused', error='上次传输尚未完成，点击继续接收。' WHERE state='transferring';
     `)
@@ -463,6 +476,85 @@ export class Store {
       `UPDATE transfers SET ${entries.map(([k]) => `${map[k as keyof typeof map]}=?`).join(',')} WHERE id=?`
     ).run(...entries.map(([, v]) => v as string | number), id)
   }
+  /**
+   * Deletes a message on this device with its transfers, receipts and undelivered copies.
+   * Returns received files that no other message still sends, for the caller to remove.
+   */
+  deleteMessage(id: string): string[] {
+    const orphaned: string[] = []
+    this.transaction(() => {
+      for (const row of this.sql(
+        `SELECT local_path FROM transfers t WHERE message_id=? AND direction='receive' AND local_path!=''
+          AND NOT EXISTS (SELECT 1 FROM transfers o WHERE o.source_path=t.local_path AND o.message_id!=t.message_id)`
+      ).all(id) as Row[])
+        orphaned.push(row.local_path as string)
+      this.sql('DELETE FROM receipts WHERE file_id IN (SELECT id FROM transfers WHERE message_id=?)').run(id)
+      this.sql('DELETE FROM transfers WHERE message_id=?').run(id)
+      this.sql('DELETE FROM deliveries WHERE message_id=?').run(id)
+      this.sql('DELETE FROM messages WHERE id=?').run(id)
+    })
+    return orphaned
+  }
+  /** Folders this device shares, oldest first. */
+  shares(): Share[] {
+    return (this.sql('SELECT data FROM shares ORDER BY rowid').all() as Row[]).map(
+      (row) => JSON.parse(row.data as string) as Share
+    )
+  }
+  saveShare(share: Share): void {
+    const { activity: _, ...data } = share
+    this.sql('INSERT INTO shares VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').run(
+      share.id,
+      JSON.stringify(data)
+    )
+  }
+  deleteShare(id: string): void {
+    this.sql('DELETE FROM shares WHERE id=?').run(id)
+  }
+
+  pairs(): StoredPair[] {
+    return (this.sql('SELECT data FROM sync_pairs ORDER BY rowid').all() as Row[]).map(
+      (row) => JSON.parse(row.data as string) as StoredPair
+    )
+  }
+  pair(id: string): StoredPair | undefined {
+    const row = this.sql('SELECT data FROM sync_pairs WHERE id=?').get(id) as Row | undefined
+    return row ? (JSON.parse(row.data as string) as StoredPair) : undefined
+  }
+  savePair(pair: StoredPair): void {
+    this.sql('INSERT INTO sync_pairs VALUES (?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').run(
+      pair.id,
+      JSON.stringify(pair)
+    )
+  }
+  deletePair(id: string): void {
+    this.transaction(() => {
+      this.sql('DELETE FROM sync_baseline WHERE pair_id=?').run(id)
+      this.sql('DELETE FROM sync_pairs WHERE id=?').run(id)
+    })
+  }
+  baseline(pairId: string): Map<string, Base> {
+    const rows = this.sql('SELECT key,size,local,remote FROM sync_baseline WHERE pair_id=?').all(
+      pairId
+    ) as Row[]
+    return new Map(
+      rows.map((r) => [
+        r.key as string,
+        { size: Number(r.size), local: Number(r.local), remote: Number(r.remote) }
+      ])
+    )
+  }
+  saveBaseline(pairId: string, baseline: Map<string, Base>): void {
+    this.transaction(() => {
+      this.sql('DELETE FROM sync_baseline WHERE pair_id=?').run(pairId)
+      const insert = this.sql('INSERT INTO sync_baseline VALUES (?,?,?,?,?)')
+      for (const [key, base] of baseline) insert.run(pairId, key, base.size, base.local, base.remote)
+    })
+  }
+  clearBaseline(pairId: string): void {
+    this.sql('DELETE FROM sync_baseline WHERE pair_id=?').run(pairId)
+  }
+
   transaction(fn: () => void): void {
     this.db.exec('BEGIN IMMEDIATE')
     try {

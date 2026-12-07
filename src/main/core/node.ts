@@ -17,6 +17,7 @@ import {
   IMAGE_TYPES,
   MAX_ACTIVE_RECEIVES,
   type ConversationInfo,
+  type FilesState,
   type HistoryPage,
   type Platform,
   type Profile,
@@ -29,10 +30,14 @@ import { certificateId, loadIdentity, type Identity } from './identity'
 import { Discovery, isLanAddress, localAddresses } from './discovery'
 import { describeFile, hashFile, safeName } from './files'
 import { directId, Store } from './store'
+import { jsonBody, respond } from './http'
+import { FileJobs } from './jobs'
+import type { ShareRequestOptions, Transport } from './remote'
+import { ShareHost } from './shares'
+import { DEFAULT_EXCLUDES, type Trash } from './tree'
 
 export { DEFAULT_PORT }
 export const CHUNK_SIZE = 4 * 1024 * 1024
-const MAX_BODY = 2 * 1024 * 1024
 /** Transfers listed in a snapshot; older attachments are loaded with their history page. */
 const RECENT_TRANSFERS = 300
 export type NodeSnapshot = Omit<Snapshot, 'version' | 'preferences' | 'canOpenAtLogin'>
@@ -56,35 +61,36 @@ export interface NodeOptions {
   port?: number
   discovery?: boolean
   autoImages?: boolean
+  /** Moves deleted files to the system trash; without it they are deleted outright (tests). */
+  trash?: Trash
+}
+interface RequestOptions {
+  host: string
+  port: number
+  path: string
+  method: string
+  /** JSON, or raw bytes for file uploads. */
+  payload?: unknown
+  expectedId?: string
+  signal?: AbortSignal
+  headers?: Record<string, string>
+  /** Milliseconds without data before the request fails. */
+  timeout?: number
 }
 
-async function jsonBody(request: IncomingMessage): Promise<unknown> {
-  const chunks: Buffer[] = []
-  let bytes = 0
-  for await (const chunk of request) {
-    bytes += chunk.length
-    if (bytes > MAX_BODY) throw new Error('请求过大。')
-    chunks.push(Buffer.from(chunk))
-  }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'))
-}
-function respond(response: ServerResponse, code: number, data: unknown): void {
-  response.writeHead(code, {
-    'Content-Type': 'application/json',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff'
-  })
-  response.end(JSON.stringify(data))
-}
 function peerCertificate(request: IncomingMessage): string {
   const raw = (request.socket as TLSSocket).getPeerCertificate().raw
   if (!raw) throw new Error('需要设备证书。')
   return certificateId(raw)
 }
 
-export class LanNode extends EventEmitter {
+export class LanNode extends EventEmitter implements Transport {
   readonly store: Store
   readonly identity: Identity
+  /** Folders this device shares with others. */
+  readonly shares: ShareHost
+  /** File browser copies and folder syncs. */
+  readonly jobs: FileJobs
   port = 0
   discoveryError = ''
   private server?: Server
@@ -119,6 +125,15 @@ export class LanNode extends EventEmitter {
       platform: (['darwin', 'win32'].includes(process.platform) ? process.platform : 'linux') as Platform
     })
     this.store.offlineAll()
+    const trash = options.trash ?? ((path: string) => rm(path, { recursive: true, force: true }))
+    this.shares = new ShareHost(this.store, trash, () => this.filesChanged())
+    this.jobs = new FileJobs({
+      store: this.store,
+      transport: this,
+      trash,
+      changed: () => this.filesChanged(),
+      peerName: (id) => this.store.peer(id)?.deviceName || '对方设备'
+    })
   }
   static async create(options: NodeOptions): Promise<LanNode> {
     return new LanNode(options, await loadIdentity(options.dataDir))
@@ -155,6 +170,19 @@ export class LanNode extends EventEmitter {
   }
   changed(): void {
     if (!this.stopping) this.emit('change')
+  }
+  /** Shared folders, sync pairs or file jobs changed. */
+  filesChanged(): void {
+    if (!this.stopping) this.emit('files')
+  }
+  filesState(): FilesState {
+    return {
+      shares: this.shares.shares(),
+      pairs: this.jobs.pairs(),
+      jobs: this.jobs.list(),
+      roots: this.jobs.roots(),
+      defaultExcludes: DEFAULT_EXCLUDES
+    }
   }
 
   async start(): Promise<void> {
@@ -252,22 +280,25 @@ export class LanNode extends EventEmitter {
     }
   }
 
-  private request(
-    host: string,
-    port: number,
-    path: string,
-    method: string,
-    payload?: unknown,
-    expectedId?: string,
-    signal?: AbortSignal,
-    headers: Record<string, string> = {}
-  ): Promise<{ response: IncomingMessage; peerId: string }> {
+  private request({
+    host,
+    port,
+    path,
+    method,
+    payload,
+    expectedId,
+    signal,
+    headers = {},
+    timeout = 20_000
+  }: RequestOptions): Promise<{ response: IncomingMessage; peerId: string }> {
     return new Promise((resolve, reject) => {
       if (this.stopping) {
         reject(new Error('应用正在退出。'))
         return
       }
-      const body = payload === undefined ? undefined : JSON.stringify(payload)
+      const raw = Buffer.isBuffer(payload)
+      const body =
+        payload === undefined ? undefined : raw ? payload : Buffer.from(JSON.stringify(payload), 'utf8')
       const request = https.request({
         host,
         port,
@@ -282,7 +313,10 @@ export class LanNode extends EventEmitter {
         headers: {
           ...headers,
           ...(body
-            ? { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(body)) }
+            ? {
+                'Content-Type': raw ? 'application/octet-stream' : 'application/json',
+                'Content-Length': String(body.length)
+              }
             : {})
         }
       })
@@ -306,7 +340,7 @@ export class LanNode extends EventEmitter {
           }
         })
       })
-      request.setTimeout(20_000, () => request.destroy(new Error('传输超时，可以稍后继续。')))
+      request.setTimeout(timeout, () => request.destroy(new Error('传输超时，可以稍后继续。')))
       request.on('error', (error) => {
         clearTimeout(connecting)
         reject(error)
@@ -324,11 +358,32 @@ export class LanNode extends EventEmitter {
     payload: unknown,
     expectedId?: string
   ): Promise<{ data: unknown; peerId: string }> {
-    const { response, peerId } = await this.request(host, port, path, 'POST', payload, expectedId)
+    const { response, peerId } = await this.request({ host, port, path, method: 'POST', payload, expectedId })
     const data = await jsonBody(response)
     if (response.statusCode !== 200)
       throw new Error((data as { error?: string }).error || `对方返回 ${response.statusCode}`)
     return { data, peerId }
+  }
+
+  /** A request to the folders a known device shares; the caller reads the response. */
+  async shareRequest(
+    peerId: string,
+    route: string,
+    body: unknown,
+    options: ShareRequestOptions = {}
+  ): Promise<IncomingMessage> {
+    const peer = this.store.peer(peerId)
+    if (!peer) throw new Error('未找到这台设备。')
+    const { response } = await this.request({
+      host: peer.host,
+      port: peer.port,
+      path: `/v1/shares/${route}`,
+      method: 'POST',
+      payload: body,
+      expectedId: peerId,
+      ...options
+    })
+    return response
   }
 
   async connect(address: string, expectedId?: string): Promise<string> {
@@ -383,15 +438,19 @@ export class LanNode extends EventEmitter {
       respond(response, 409, { error: '不能连接当前设备。' })
       return
     }
-    const rate = this.receivedRate.get(actor)
-    if (rate && Date.now() - rate.start < 1000) {
-      if (++rate.count > 80) {
-        respond(response, 429, { error: '请求过于频繁。' })
-        return
-      }
-    } else this.receivedRate.set(actor, { start: Date.now(), count: 1 })
-    if (this.receivedRate.size > 512) this.receivedRate.delete(this.receivedRate.keys().next().value!)
     const path = request.url || ''
+    const sharing = path.startsWith('/v1/shares/') && request.method === 'POST'
+    // Devices granted a shared folder copy many small files; everyone else is rate limited.
+    if (!sharing || !this.shares.granted(actor)) {
+      const rate = this.receivedRate.get(actor)
+      if (rate && Date.now() - rate.start < 1000) {
+        if (++rate.count > 80) {
+          respond(response, 429, { error: '请求过于频繁。' })
+          return
+        }
+      } else this.receivedRate.set(actor, { start: Date.now(), count: 1 })
+      if (this.receivedRate.size > 512) this.receivedRate.delete(this.receivedRate.keys().next().value!)
+    }
     if (path === '/v1/hello' && request.method === 'POST') {
       const hello = helloSchema.parse(await jsonBody(request))
       if (actor !== hello.profile.id) {
@@ -406,6 +465,10 @@ export class LanNode extends EventEmitter {
     }
     if (!this.store.peer(actor)) {
       respond(response, 403, { error: '请先发现并连接设备。' })
+      return
+    }
+    if (sharing) {
+      await this.shares.handle(actor, path.slice('/v1/shares/'.length), request, response)
       return
     }
     if (path === '/v1/events' && request.method === 'POST') {
@@ -609,6 +672,37 @@ export class LanNode extends EventEmitter {
     this.changed()
     for (const id of conversation.members) if (id !== this.profile.id) void this.flush(id)
   }
+  /** Sends a copy of a message, text and files, to another conversation. */
+  async forward(messageId: string, conversationId: string): Promise<void> {
+    const message = this.store.message(messageId)
+    if (!message) throw new Error('消息不存在。')
+    const paths: string[] = []
+    for (const file of this.store.transfersFor([messageId])) {
+      const path =
+        file.direction === 'send' ? file.sourcePath : file.state === 'complete' ? file.localPath : ''
+      if (!path) throw new Error(`「${file.name}」还没有接收完成，接收后才能转发。`)
+      paths.push(path)
+    }
+    await this.send(conversationId, message.text, paths)
+  }
+  /**
+   * Deletes a message from this device only: downloads stop, received copies are removed and
+   * devices it has not reached yet no longer get it.
+   */
+  async deleteMessage(id: string): Promise<void> {
+    const files = this.store.transfersFor([id]).filter((file) => file.direction === 'receive')
+    for (const file of files) {
+      this.store.updateTransfer(file.id, { state: 'cancelled' })
+      await this.pauseFile(file.id)
+    }
+    const orphaned = this.store.deleteMessage(id)
+    const downloads = join(this.options.dataDir, 'downloads')
+    await Promise.allSettled([
+      ...orphaned.map((path) => rm(path, { force: true })),
+      ...files.map((file) => rm(join(downloads, `${file.id}-${safeName(file.name)}.part`), { force: true }))
+    ])
+    this.changed()
+  }
   private async flush(peerId: string): Promise<void> {
     if (this.flushing.has(peerId) || this.stopping) return
     const peer = this.store.peer(peerId)
@@ -745,16 +839,15 @@ export class LanNode extends EventEmitter {
         if (!peer) throw new Error('发送设备暂时不可用。')
         const start = offset,
           end = Math.min(offset + CHUNK_SIZE - 1, file.size - 1)
-        const { response } = await this.request(
-          peer.host,
-          peer.port,
-          `/v1/files/${file.id}`,
-          'GET',
-          undefined,
-          peer.id,
+        const { response } = await this.request({
+          host: peer.host,
+          port: peer.port,
+          path: `/v1/files/${file.id}`,
+          method: 'GET',
+          expectedId: peer.id,
           signal,
-          { Range: `bytes=${start}-${end}` }
-        )
+          headers: { Range: `bytes=${start}-${end}` }
+        })
         if (
           response.statusCode !== 206 ||
           response.headers['content-range'] !== `bytes ${start}-${end}/${file.size}` ||
@@ -869,6 +962,8 @@ export class LanNode extends EventEmitter {
     this.stopping = true
     clearInterval(this.timer)
     this.discovery?.stop()
+    await this.jobs.stop()
+    await this.shares.stop()
     for (const entry of this.waiting.values()) entry.resolve()
     this.waiting.clear()
     this.autoImages.clear()
