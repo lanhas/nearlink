@@ -411,7 +411,15 @@ try {
   })
   await expect
     .poll(menuLabels)
-    .toEqual(expect.arrayContaining(['打开', '在文件夹中显示', '另存为…', '转发…', '删除']))
+    .toEqual(
+      expect.arrayContaining([
+        '打开',
+        process.platform === 'darwin' ? '在访达中显示' : '在文件夹中显示',
+        '另存为…',
+        '转发…',
+        '删除'
+      ])
+    )
   await chooseMenu('转发…')
   await reply.locator('.message-text').click({ button: 'right' })
   await page.getByRole('dialog').locator('.forward-target').filter({ hasText: '随手记' }).click()
