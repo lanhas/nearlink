@@ -1,9 +1,16 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { ArrowRight, CircleHelp, FolderOpen, Hash, Paperclip, Search, Users } from 'lucide-react'
-import { DEFAULT_PORT, type SearchResult, type Snapshot, type Transfer } from '../../../shared/types'
+import { ArrowRight, CircleHelp, FolderOpen, Forward, Hash, Paperclip, Search, Users } from 'lucide-react'
+import {
+  DEFAULT_PORT,
+  type Conversation,
+  type Message,
+  type SearchResult,
+  type Snapshot,
+  type Transfer
+} from '../../../shared/types'
 import { api } from '../lib/api'
 import { bytes, day, time } from '../lib/format'
-import { Avatar, Loading, Modal } from '../components/ui'
+import { Avatar, Loading, Mark, Modal } from '../components/ui'
 
 export function ConnectModal({
   close,
@@ -75,7 +82,8 @@ export function ConnectModal({
         <div className="notice">
           <CircleHelp size={16} />
           <span>
-            连接失败时，请确认两台设备在同一网络，并允许邻线通过防火墙。访客 Wi-Fi 的设备隔离也会阻止通信。
+            连接失败时，请确认两台设备在同一网络，并允许 Nearlink 通过防火墙。访客 Wi-Fi
+            的设备隔离也会阻止通信。
           </span>
         </div>
       </form>
@@ -339,6 +347,98 @@ export function ImagePreview({
       }
     >
       <img src={`nearlink-media://file/${file.id}`} alt={file.name} draggable={false} />
+    </Modal>
+  )
+}
+
+export function ForwardModal({
+  snapshot,
+  message,
+  close,
+  fail,
+  done
+}: {
+  snapshot: Snapshot
+  message: Message
+  close: () => void
+  fail: (error: unknown) => void
+  done: (conversation: Conversation) => void
+}) {
+  const [query, setQuery] = useState('')
+  const [busy, setBusy] = useState('')
+  const q = query.trim().toLowerCase()
+  const peers = new Map(snapshot.peers.map((p) => [p.id, p]))
+  const conversations = [...snapshot.conversations]
+    .sort((a, b) => (a.kind === 'self' ? -1 : b.kind === 'self' ? 1 : b.updatedAt - a.updatedAt))
+    .filter((c) => !q || c.title.toLowerCase().includes(q))
+  const files = message.attachments.length
+  const summary = message.text
+    ? message.text.length > 60
+      ? message.text.slice(0, 60) + '…'
+      : message.text
+    : `${files} 个文件`
+  return (
+    <Modal
+      title="转发到"
+      subtitle={files && message.text ? `${summary}（含 ${files} 个文件）` : summary}
+      className="forward-modal"
+      onClose={close}
+    >
+      <div className="search-field">
+        <Search size={16} />
+        <input
+          autoFocus
+          placeholder="搜索会话"
+          aria-label="搜索会话"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+      </div>
+      <div className="forward-list">
+        {conversations.map((c) => {
+          const peer =
+            c.kind === 'direct'
+              ? peers.get(c.members.find((id) => id !== snapshot.profile.id) ?? '')
+              : undefined
+          return (
+            <button
+              key={c.id}
+              className="forward-target"
+              disabled={Boolean(busy)}
+              onClick={() => {
+                setBusy(c.id)
+                void api
+                  .forward(message.id, c.id)
+                  .then(() => done(c))
+                  .catch(fail)
+                  .finally(() => setBusy(''))
+              }}
+            >
+              {c.kind === 'direct' ? (
+                <Avatar profile={peer} size={34} online={peer?.online ?? false} />
+              ) : (
+                <span className={'conversation-symbol' + (c.kind === 'self' ? ' self' : '')}>
+                  {c.kind === 'self' ? <Mark size={19} /> : <Hash size={17} />}
+                </span>
+              )}
+              <span>
+                <strong>{c.title}</strong>
+                <small>
+                  {c.kind === 'self'
+                    ? '仅保存在本机'
+                    : c.kind === 'group'
+                      ? `群聊 · ${c.members.length} 位成员`
+                      : peer
+                        ? `${peer.deviceName}${peer.online ? ' · 在线' : ' · 离线，上线后送达'}`
+                        : '设备'}
+                </small>
+              </span>
+              {busy === c.id ? <Loading /> : <Forward size={15} />}
+            </button>
+          )
+        })}
+        {!conversations.length && <p className="search-empty">没有找到会话</p>}
+      </div>
     </Modal>
   )
 }

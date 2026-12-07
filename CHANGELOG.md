@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0 — 2026-12-07
+
+- Files: a two-pane browser for folders other devices share. Upload, download, drag between panes, rename, delete and create folders, with a job queue that reports progress and per-item errors.
+- Shared folders: each device is granted read-only or read-write access by its certificate; paths stay inside the folder, links are refused and deleted items go to the system trash.
+- Folder sync: one click makes the other side match, sending only changed files and propagating deletions; switching the direction pulls the other side's changes back. A baseline of the last sync detects changes made on the receiving side, and the first sync or a sync that would lose such changes asks for confirmation first. Exclusion rules follow .gitignore and skip node_modules, virtual environments and system files by default.
+- Pasting files copied in Finder, Explorer or a Linux file manager attaches them instead of pasting their names.
+- Right-click menu on messages: copy text or links, open, reveal or save attachments, forward to another conversation and delete on this device. The hover copy button is gone; text fields get a native edit menu.
+- The installed app, shortcuts, window title and notifications are named just "Nearlink".
+- File operations report connection problems in words instead of error codes.
+
 ## 0.2.1 — 2026-11-29
 
 First published release with Linux packages; 0.2.0 was tagged but stopped by the release checks.

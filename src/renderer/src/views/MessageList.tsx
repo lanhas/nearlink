@@ -1,5 +1,5 @@
 import { memo } from 'react'
-import { Check, Clock3, Copy } from 'lucide-react'
+import { Check, Clock3 } from 'lucide-react'
 import type { Message, Peer, Profile, Transfer } from '../../../shared/types'
 import { day, time } from '../lib/format'
 import { linkify } from '../lib/linkify'
@@ -7,6 +7,15 @@ import { Avatar } from '../components/ui'
 import { FileCard, type FileAction } from '../components/FileCard'
 
 const GROUP_GAP = 5 * 60_000
+
+/** What was right-clicked in a message. */
+export interface MessageTarget {
+  /** Text selected inside the message. */
+  selection: string
+  link?: string
+  /** The attachment under the pointer, or the only one. */
+  file?: string
+}
 
 function MessageText({ text, openLink }: { text: string; openLink: (url: string) => void }) {
   return (
@@ -40,7 +49,7 @@ export const MessageList = memo(function MessageList({
   highlight,
   action,
   preview,
-  copy,
+  menu,
   openLink
 }: {
   messages: Message[]
@@ -50,7 +59,7 @@ export const MessageList = memo(function MessageList({
   highlight: string
   action: (name: FileAction, id: string) => void
   preview: (file: Transfer) => void
-  copy: (text: string) => void
+  menu: (message: Message, target: MessageTarget) => void
   openLink: (url: string) => void
 }) {
   return (
@@ -76,6 +85,20 @@ export const MessageList = memo(function MessageList({
               className={
                 'message-row' + (grouped ? ' grouped' : '') + (highlight === message.id ? ' highlight' : '')
               }
+              onContextMenu={(event) => {
+                event.preventDefault()
+                const element = event.target as HTMLElement
+                const selection = window.getSelection()
+                const inside =
+                  selection && !selection.isCollapsed && event.currentTarget.contains(selection.anchorNode)
+                menu(message, {
+                  selection: inside ? selection.toString() : '',
+                  link: element.closest('a')?.getAttribute('href') ?? undefined,
+                  file:
+                    element.closest<HTMLElement>('[data-file]')?.dataset.file ??
+                    (message.attachments.length === 1 ? message.attachments[0].id : undefined)
+                })
+              }}
             >
               <div className="message-gutter">
                 {grouped ? (
@@ -118,18 +141,6 @@ export const MessageList = memo(function MessageList({
                   </div>
                 )}
               </div>
-              {message.text && (
-                <div className="message-tools">
-                  <button
-                    className="icon-button"
-                    title="复制文本"
-                    aria-label="复制文本"
-                    onClick={() => copy(message.text)}
-                  >
-                    <Copy size={14} />
-                  </button>
-                </div>
-              )}
             </article>
           </div>
         )

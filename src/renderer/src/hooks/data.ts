@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   Appearance,
+  FilesState,
   HistoryPage,
   Message,
   SearchResult,
@@ -52,6 +53,30 @@ export function useSnapshot(onError: (error: unknown) => void): Snapshot | undef
     }
   }, [onError])
   return snapshot
+}
+
+/** Shared folders, sync pairs and file jobs; jobs report progress several times a second. */
+export function useFiles(onError: (error: unknown) => void): FilesState | undefined {
+  const [state, setState] = useState<FilesState>()
+  useEffect(() => {
+    if (!api) return
+    let alive = true
+    const refresh = coalesced(async () => {
+      try {
+        const next = await api.files.state()
+        if (alive) setState(next)
+      } catch (error) {
+        if (alive) onError(error)
+      }
+    })
+    refresh()
+    const off = api.files.onChange(refresh)
+    return () => {
+      alive = false
+      off()
+    }
+  }, [onError])
+  return state
 }
 
 export function useUpdateState(): UpdateState | undefined {
@@ -257,7 +282,18 @@ export function useConversation(id: string, onError: (error: unknown) => void) {
     }
   }, [id, onError])
 
+  /** Drops a message deleted on this device. */
+  const remove = useCallback(
+    (messageId: string) =>
+      setView((v) => ({
+        ...v,
+        messages: v.messages.filter((m) => m.id !== messageId),
+        highlight: v.highlight === messageId ? '' : v.highlight
+      })),
+    []
+  )
+
   // Until the effect above loads a newly selected conversation, never show the previous one.
   const placeholder = useMemo(() => blank(id), [id])
-  return { view: view.id === id ? view : placeholder, loadOlder, jumpTo, backToLatest }
+  return { view: view.id === id ? view : placeholder, loadOlder, jumpTo, backToLatest, remove }
 }

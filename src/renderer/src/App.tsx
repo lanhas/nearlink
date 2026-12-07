@@ -2,13 +2,21 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { CircleAlert, CircleCheck, Info, Paperclip, X } from 'lucide-react'
 import type { DraftFile, Peer, SearchResult, Transfer } from '../../shared/types'
 import { api } from './lib/api'
-import { useAppearance, useConversation, useSnapshot, useToasts, useUpdateState } from './hooks/data'
+import {
+  useAppearance,
+  useConversation,
+  useFiles,
+  useSnapshot,
+  useToasts,
+  useUpdateState
+} from './hooks/data'
 import { Loading, Mark } from './components/ui'
 import type { FileAction } from './components/FileCard'
 import { Rail, Sidebar, type Panel, type View } from './views/Navigation'
 import { ChatView } from './views/Chat'
 import { EMPTY_DRAFT, type Draft } from './views/Composer'
 import { DevicesView } from './views/Devices'
+import { activeJob, FilesView } from './views/Files'
 import { TransfersView } from './views/Transfers'
 import { ProfileModal } from './modals/Profile'
 import { SettingsModal } from './modals/Settings'
@@ -20,6 +28,7 @@ const MAX_ATTACHMENTS = 32
 export default function App() {
   const { toast, show, fail, dismiss } = useToasts()
   const snapshot = useSnapshot(fail)
+  const files = useFiles(fail)
   const update = useUpdateState()
   useAppearance(snapshot?.preferences.appearance)
   const [view, setView] = useState<View>('chat')
@@ -184,21 +193,33 @@ export default function App() {
           <div className="titlebar-brand">
             <Mark size={16} />
             <strong>Nearlink</strong>
-            <span>邻线</span>
           </div>
         </header>
       )}
-      <div className={'workspace' + (view === 'chat' && details ? ' with-details' : '')}>
-        <Rail snapshot={snapshot} view={view} setView={setView} update={update} openPanel={setPanel} />
-        <Sidebar
+      <div
+        className={
+          'workspace' + (view === 'files' ? ' wide' : view === 'chat' && details ? ' with-details' : '')
+        }
+      >
+        <Rail
           snapshot={snapshot}
-          selected={selected}
-          active={view === 'chat'}
-          openConversation={openConversation}
-          openPeer={openPeer}
+          view={view}
+          setView={setView}
+          update={update}
+          jobs={files?.jobs.filter(activeJob).length ?? 0}
           openPanel={setPanel}
-          showDevices={() => setView('devices')}
         />
+        {view !== 'files' && (
+          <Sidebar
+            snapshot={snapshot}
+            selected={selected}
+            active={view === 'chat'}
+            openConversation={openConversation}
+            openPeer={openPeer}
+            openPanel={setPanel}
+            showDevices={() => setView('devices')}
+          />
+        )}
         {view === 'chat' && conversation && (
           <ChatView
             snapshot={snapshot}
@@ -217,6 +238,16 @@ export default function App() {
             fail={fail}
           />
         )}
+        {view === 'files' &&
+          (files ? (
+            <FilesView snapshot={snapshot} files={files} notify={show} fail={fail} />
+          ) : (
+            <main className="files-main">
+              <div className="pane-empty">
+                <Loading size={20} />
+              </div>
+            </main>
+          ))}
         {view === 'devices' && (
           <DevicesView
             snapshot={snapshot}

@@ -153,4 +153,4 @@ jobs:
           else
             args=(--target "$GITHUB_SHA")
           fi
-          gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" "${args[@]}" --title "Nearlink $tag · 邻线" --notes-file "docs/releases/$tag.md"
+          gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" "${args[@]}" --title "Nearlink $tag" --notes-file "docs/releases/$tag.md"

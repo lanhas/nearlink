@@ -1,7 +1,7 @@
 {
   "name": "nearlink",
-  "version": "0.2.1",
-  "description": "邻线 Nearlink — 局域网聊天与文件传输",
+  "version": "0.3.0",
+  "description": "Nearlink — 局域网聊天、文件传输与文件夹同步",
   "homepage": "https://github.com/lanhas/nearlink",
   "repository": {
     "type": "git",
@@ -93,7 +93,7 @@
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.plist",
       "extendInfo": {
-        "NSLocalNetworkUsageDescription": "邻线需要在局域网内发现设备并传输消息与文件。"
+        "NSLocalNetworkUsageDescription": "Nearlink 需要在局域网内发现设备并传输消息与文件。"
       },
       "identity": "-"
     },
@@ -116,7 +116,7 @@
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
-      "shortcutName": "Nearlink 邻线",
+      "shortcutName": "Nearlink",
       "artifactName": "Nearlink-win-x64-setup.exe",
       "include": "build/installer.nsh"
     },
@@ -138,12 +138,12 @@
       "description": "Chat and send files to devices on your local network. No account or server required.",
       "desktop": {
         "entry": {
-          "Name[zh_CN]": "Nearlink 邻线",
+          "Name[zh_CN]": "Nearlink",
           "GenericName": "LAN Messenger",
           "GenericName[zh_CN]": "局域网聊天与文件传输",
-          "Comment[zh_CN]": "无需账号的局域网聊天与文件传输",
+          "Comment[zh_CN]": "无需账号的局域网聊天、文件传输与同步",
           "Keywords": "LAN;chat;messenger;file;transfer;share;Nearlink;",
-          "Keywords[zh_CN]": "局域网;聊天;文件;传输;互传;邻线;",
+          "Keywords[zh_CN]": "局域网;聊天;文件;传输;互传;同步;邻线;",
           "StartupNotify": "true"
         }
       }

@@ -103,7 +103,7 @@ export function applicationMenu(actions: DesktopActions): Menu {
 export function createTray(icon: string, actions: DesktopActions): { setUnread(count: number): void } {
   const size = process.platform === 'darwin' ? 18 : 32
   const tray = new Tray(nativeImage.createFromPath(icon).resize({ width: size, height: size }))
-  tray.setToolTip('Nearlink · 邻线')
+  tray.setToolTip('Nearlink')
   let shown = -1
   const setUnread = (count: number): void => {
     if (count === shown) return
@@ -112,12 +112,12 @@ export function createTray(icon: string, actions: DesktopActions): { setUnread(c
     tray.setContextMenu(
       Menu.buildFromTemplate([
         {
-          label: count ? `打开邻线（${count > 99 ? '99+' : count} 条未读）` : '打开邻线',
+          label: count ? `打开 Nearlink（${count > 99 ? '99+' : count} 条未读）` : '打开 Nearlink',
           click: actions.show
         },
         { label: '检查更新…', click: actions.checkUpdates },
         { type: 'separator' },
-        { label: '退出邻线', click: actions.quit }
+        { label: '退出 Nearlink', click: actions.quit }
       ])
     )
   }

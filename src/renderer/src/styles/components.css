@@ -294,6 +294,7 @@
   margin: 6px auto 0;
   font-size: var(--text-md);
   line-height: 1.6;
+  text-wrap: pretty;
 }
 .boot {
   height: 100vh;

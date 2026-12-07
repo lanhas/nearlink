@@ -1,4 +1,10 @@
-import { BrowserWindow, nativeTheme, type BrowserWindowConstructorOptions } from 'electron'
+import {
+  BrowserWindow,
+  Menu,
+  nativeTheme,
+  type BrowserWindowConstructorOptions,
+  type MenuItemConstructorOptions
+} from 'electron'
 
 /** Height of the custom title bar on macOS and Windows; matches --titlebar-height in style.css. */
 export const TITLEBAR_HEIGHT = 40
@@ -25,7 +31,7 @@ function chrome(): BrowserWindowConstructorOptions {
 
 export function createMainWindow(options: { icon: string; preload: string; dev?: string }): BrowserWindow {
   const window = new BrowserWindow({
-    title: 'Nearlink · 邻线',
+    title: 'Nearlink',
     width: 1280,
     height: 860,
     minWidth: 900,
@@ -58,6 +64,25 @@ export function createMainWindow(options: { icon: string; preload: string; dev?:
       }
     })
   )
+  // Text fields get the usual editing menu; messages and files show menus of their own.
+  window.webContents.on('context-menu', (_event, params) => {
+    const flags = params.editFlags
+    const template: MenuItemConstructorOptions[] = params.isEditable
+      ? [
+          { role: 'undo', label: '撤销', enabled: flags.canUndo },
+          { role: 'redo', label: '重做', enabled: flags.canRedo },
+          { type: 'separator' },
+          { role: 'cut', label: '剪切', enabled: flags.canCut },
+          { role: 'copy', label: '复制', enabled: flags.canCopy },
+          { role: 'paste', label: '粘贴', enabled: flags.canPaste },
+          { type: 'separator' },
+          { role: 'selectAll', label: '全选', enabled: flags.canSelectAll }
+        ]
+      : params.selectionText.trim()
+        ? [{ role: 'copy', label: '复制' }]
+        : []
+    if (template.length) Menu.buildFromTemplate(template).popup({ window })
+  })
   window.webContents.on('will-navigate', (event) => event.preventDefault())
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   const repaint = (): void => applyWindowTheme(window)

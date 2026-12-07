@@ -1,6 +1,7 @@
 import { useLayoutEffect, type RefObject } from 'react'
 import { ArrowUp, Paperclip, X } from 'lucide-react'
 import type { DraftFile } from '../../../shared/types'
+import { api } from '../lib/api'
 import { bytes } from '../lib/format'
 import { FileIcon, fileKind, Loading } from '../components/ui'
 
@@ -11,6 +12,19 @@ export interface Draft {
 export const EMPTY_DRAFT: Draft = { text: '', files: [] }
 const MAX_HEIGHT = 220
 
+/**
+ * What a paste adds as attachments: files copied in a file manager, or an image such as a
+ * screenshot. Office and browsers put a picture of copied text beside the text, so a paste
+ * with text adds an image only when nothing else was copied.
+ */
+export function pastedKind(data: DataTransfer): 'files' | 'image' | null {
+  const files = Array.from(data.files)
+  if (files.length && (api.pastedFiles(files) || files.some((file) => !file.type.startsWith('image/'))))
+    return 'files'
+  if (data.types.includes('text/plain')) return null
+  return files.length || data.types.some((type) => type.startsWith('image/')) ? 'image' : null
+}
+
 export function Composer({
   draft,
   busy,
@@ -19,6 +33,7 @@ export function Composer({
   onText,
   onAttach,
   onRemove,
+  onPasteFiles,
   onPasteImage,
   onSend
 }: {
@@ -29,6 +44,7 @@ export function Composer({
   onText: (text: string) => void
   onAttach: () => void
   onRemove: (file: DraftFile) => void
+  onPasteFiles: (files: File[]) => void
   onPasteImage: () => void
   onSend: () => void
 }) {
@@ -93,12 +109,11 @@ export function Composer({
               }
             }}
             onPaste={(e) => {
-              const types = Array.from(e.clipboardData.items).map((item) => item.type)
-              // Screenshots and copied images arrive without text; keep text pastes untouched.
-              if (types.some((type) => type.startsWith('image/')) && !types.includes('text/plain')) {
-                e.preventDefault()
-                onPasteImage()
-              }
+              const kind = pastedKind(e.clipboardData)
+              if (!kind) return
+              e.preventDefault()
+              if (kind === 'files') onPasteFiles(Array.from(e.clipboardData.files))
+              else onPasteImage()
             }}
           />
           <button

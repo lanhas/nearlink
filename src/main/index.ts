@@ -34,6 +34,7 @@ let quitting = false
 let stopping = false
 let stopped = false
 let refresh: ReturnType<typeof setTimeout> | undefined
+let filesRefresh: ReturnType<typeof setTimeout> | undefined
 let badge = 0
 
 if (!app.requestSingleInstanceLock()) app.quit()
@@ -78,7 +79,8 @@ function showPanel(panel: 'updates' | 'settings', check = false): void {
 /** Stops the LAN node. Its database closes at the end, so a refresh still scheduled must not run. */
 function stopNode(): Promise<void> {
   clearTimeout(refresh)
-  refresh = undefined
+  clearTimeout(filesRefresh)
+  refresh = filesRefresh = undefined
   stopping = true
   return node!.stop().finally(() => {
     stopped = true
@@ -97,6 +99,15 @@ function scheduleRefresh(): void {
     if (process.platform === 'darwin') app.dock?.setBadge(unread ? String(unread) : '')
     // Ubuntu Dock and KDE show this through the LauncherEntry D-Bus API.
     else if (process.platform === 'linux') app.setBadgeCount(unread)
+  }, 100)
+}
+
+/** Shared folders, sync pairs and file jobs; progress arrives several times a second. */
+function scheduleFilesRefresh(): void {
+  if (filesRefresh || stopping) return
+  filesRefresh = setTimeout(() => {
+    filesRefresh = undefined
+    send('nearlink:files-changed')
   }, 100)
 }
 
@@ -125,8 +136,8 @@ function backgroundHint(): void {
   node.store.setSetting('background-hint', '1')
   if (!Notification.isSupported()) return
   new Notification({
-    title: '邻线仍在后台运行',
-    body: '关闭窗口后仍会接收消息和文件。再次打开邻线即可回到窗口；完全退出请使用托盘菜单或 Ctrl+Q。',
+    title: 'Nearlink 仍在后台运行',
+    body: '关闭窗口后仍会接收消息和文件。再次打开 Nearlink 即可回到窗口；完全退出请使用托盘菜单或 Ctrl+Q。',
     icon: iconPath,
     silent: true
   }).show()
@@ -136,7 +147,9 @@ async function start(): Promise<void> {
   if (process.platform === 'win32') app.setAppUserModelId('io.nearlink.desktop')
   node = await LanNode.create({
     dataDir: app.getPath('userData'),
-    discovery: process.env.NEARLINK_NO_DISCOVERY !== '1'
+    discovery: process.env.NEARLINK_NO_DISCOVERY !== '1',
+    // Files deleted here, or by a device syncing into a shared folder, can be restored.
+    trash: (path) => shell.trashItem(path)
   })
   await node.start()
   if (updateTesting() && process.env.NEARLINK_UPDATE_TEST_FAIL_VERSION === app.getVersion()) {
@@ -165,7 +178,7 @@ async function start(): Promise<void> {
   }
   Menu.setApplicationMenu(applicationMenu(actions))
   app.setAboutPanelOptions({
-    applicationName: 'Nearlink 邻线',
+    applicationName: 'Nearlink',
     applicationVersion: app.getVersion(),
     copyright: 'MIT License',
     website: 'https://github.com/lanhas/nearlink',
@@ -198,6 +211,7 @@ async function start(): Promise<void> {
     preferencesChanged: () => send('nearlink:changed')
   })
   node.on('change', scheduleRefresh)
+  node.on('files', scheduleFilesRefresh)
   node.on('message', notify)
   tray = createTray(iconPath, actions)
   scheduleRefresh()

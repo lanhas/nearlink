@@ -156,7 +156,187 @@ export interface UpdateState {
   error?: string
 }
 
+/** A file or folder in a directory listing. */
+export interface FileEntry {
+  name: string
+  dir: boolean
+  size: number
+  mtime: number
+}
+
+export type ShareAccess = 'read' | 'write'
+
+/** A folder this device shares, with the devices allowed to use it. */
+export interface Share {
+  id: string
+  name: string
+  path: string
+  /** Device id → access. Devices not listed cannot see the folder. */
+  grants: Record<string, ShareAccess>
+  createdAt: number
+  /** Latest use by another device since the app started. */
+  activity?: { peerId: string; at: number; write: boolean }
+}
+
+/** A folder another device shares with this one. */
+export interface RemoteShare {
+  id: string
+  name: string
+  access: ShareAccess
+}
+
+/** A local folder the file browser may show. */
+export interface LocalRoot {
+  id: string
+  name: string
+  path: string
+  /** Built-in roots (the home folder) cannot be removed. */
+  fixed: boolean
+}
+
+export type LocalLocation = { side: 'local'; root: string; path: string }
+export type RemoteLocation = { side: 'remote'; peer: string; share: string; path: string }
+/** A folder in the file browser; `path` is relative and uses '/' separators. */
+export type FileLocation = LocalLocation | RemoteLocation
+
+/** `push` makes the other device's folder match this one; `pull` the reverse. */
+export type SyncDirection = 'push' | 'pull'
+
+export interface SyncRun {
+  at: number
+  direction: SyncDirection
+  state: 'done' | 'partial' | 'failed' | 'cancelled'
+  copied: number
+  deleted: number
+  failed: number
+  message: string
+}
+
+/** A local folder kept identical to a folder another device shares, one direction at a time. */
+export interface SyncPair {
+  id: string
+  name: string
+  localPath: string
+  peerId: string
+  share: string
+  shareName: string
+  /** Folder inside the share; '' for the shared folder itself. */
+  remotePath: string
+  direction: SyncDirection
+  excludes: string[]
+  createdAt: number
+  lastRun?: SyncRun
+}
+
+export interface SyncPairInput {
+  id?: string
+  name: string
+  /** Required for a new pair; an edit without it keeps the local folder. */
+  local?: { root: string; path: string }
+  peerId: string
+  share: string
+  shareName: string
+  remotePath: string
+  direction: SyncDirection
+  excludes: string[]
+}
+
+export interface SyncChange {
+  path: string
+  kind: 'add' | 'update' | 'delete' | 'mkdir'
+  dir?: boolean
+  size?: number
+  /** Overwrites or deletes something changed on the receiving side since the last sync. */
+  conflict?: boolean
+}
+
+/** What a sync would do, shown for confirmation before anything is replaced or deleted. */
+export interface SyncReview {
+  first: boolean
+  copies: number
+  bytes: number
+  deletes: number
+  mkdirs: number
+  conflicts: number
+  /** The first changes, conflicts first. */
+  changes: SyncChange[]
+  skipped: { path: string; reason: string }[]
+}
+
+export type FileJobState = 'queued' | 'scanning' | 'review' | 'running' | 'done' | 'failed' | 'cancelled'
+
+/** A folder sync or a copy between the two panes of the file browser. */
+export interface FileJob {
+  id: string
+  kind: 'upload' | 'download' | 'sync'
+  title: string
+  peerId: string
+  pairId?: string
+  direction: SyncDirection
+  state: FileJobState
+  /** What the job is doing right now. */
+  phase: string
+  files: number
+  filesDone: number
+  bytes: number
+  bytesDone: number
+  deletes: number
+  /** Bytes per second while copying. */
+  speed: number
+  failed: number
+  errors: { path: string; message: string }[]
+  review?: SyncReview
+  /** What the job changed, for its details. */
+  changes: SyncChange[]
+  startedAt: number
+  finishedAt: number
+  summary: string
+}
+
+export interface FilesState {
+  shares: Share[]
+  pairs: SyncPair[]
+  jobs: FileJob[]
+  roots: LocalRoot[]
+  /** Exclusion rules suggested for a new sync pair. */
+  defaultExcludes: string[]
+}
+
+export interface FilesAPI {
+  state(): Promise<FilesState>
+  onChange(listener: () => void): () => void
+  list(location: FileLocation): Promise<FileEntry[]>
+  /** Folders a device shares with this one; the device must be online. */
+  shares(peerId: string): Promise<RemoteShare[]>
+  addRoot(): Promise<LocalRoot | null>
+  removeRoot(id: string): Promise<void>
+  mkdir(location: FileLocation, name: string): Promise<void>
+  rename(location: FileLocation, from: string, to: string): Promise<void>
+  /** Moves items to the trash of the device that holds them. */
+  remove(location: FileLocation, names: string[]): Promise<void>
+  /** Copies items between this device and another; returns the job id. */
+  transfer(from: FileLocation, names: string[], to: FileLocation): Promise<string>
+  open(location: LocalLocation, name: string): Promise<void>
+  reveal(location: LocalLocation, name: string): Promise<void>
+  addShare(): Promise<Share | null>
+  updateShare(id: string, patch: { name?: string; grants?: Record<string, ShareAccess> }): Promise<void>
+  removeShare(id: string): Promise<void>
+  revealShare(id: string): Promise<void>
+  savePair(pair: SyncPairInput): Promise<string>
+  removePair(id: string): Promise<void>
+  /** Starts syncing a pair in the given direction; returns the job id. */
+  sync(pairId: string, direction: SyncDirection): Promise<string>
+  confirm(jobId: string): Promise<void>
+  cancel(jobId: string): Promise<void>
+  clearJobs(): Promise<void>
+}
+
+export type MenuItem = { id: string; label: string; enabled?: boolean } | { type: 'separator' }
+
 export interface NearlinkAPI {
+  files: FilesAPI
+  /** Shows a native context menu and resolves with the chosen item id. */
+  menu(items: MenuItem[]): Promise<string | null>
   updateState(): Promise<UpdateState>
   checkUpdate(): Promise<void>
   downloadUpdate(): Promise<void>
@@ -176,6 +356,10 @@ export interface NearlinkAPI {
   chooseAvatar(): Promise<string | null>
   chooseFiles(): Promise<DraftFile[]>
   dropFiles(files: File[]): Promise<DraftFile[]>
+  /** Whether pasting attaches files: copied in a file manager rather than as text or image data. */
+  pastedFiles(files: File[]): boolean
+  /** Attaches the files on the system clipboard. */
+  pasteFiles(files: File[]): Promise<DraftFile[]>
   pasteImage(): Promise<DraftFile | null>
   discardFiles(tokens: string[]): Promise<void>
   copy(text: string): Promise<void>
@@ -186,6 +370,11 @@ export interface NearlinkAPI {
   cancel(id: string): Promise<void>
   reveal(id: string): Promise<void>
   saveAs(id: string): Promise<void>
+  openFile(id: string): Promise<void>
+  copyImage(id: string): Promise<void>
+  forward(messageId: string, conversationId: string): Promise<void>
+  /** Deletes a message on this device after asking; resolves whether it was deleted. */
+  deleteMessage(messageId: string): Promise<boolean>
   openData(): Promise<void>
   search(query: string): Promise<SearchResult[]>
   onChange(listener: () => void): () => void
