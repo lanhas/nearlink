@@ -251,7 +251,7 @@ try {
   await settle()
   await page.screenshot({ path: join(directory, 'chat.png') })
   if (!packaged) await page.screenshot({ path: 'docs/assets/chat.png' })
-  await page.getByRole('button', { name: '搜索', exact: true }).click()
+  await page.getByRole('button', { name: /搜索消息与文件/ }).click()
   await page.getByPlaceholder('输入关键词…').fill('项目资料')
   await expect(page.locator('.search-result')).toHaveCount(1)
   await page.locator('.search-result').click()

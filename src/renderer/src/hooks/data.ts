@@ -4,7 +4,6 @@ import type {
   FilesState,
   HistoryPage,
   Message,
-  SearchResult,
   Snapshot,
   Transfer,
   UpdateState
@@ -141,6 +140,7 @@ export function useToasts() {
 }
 
 const PAGE = 100
+type MessageLocation = Pick<Message, 'id' | 'conversationId' | 'seq'>
 export interface ConversationView {
   id: string
   messages: Message[]
@@ -169,10 +169,13 @@ export function useConversation(id: string, onError: (error: unknown) => void) {
   const [view, setView] = useState<ConversationView>(() => blank(id))
   const latest = useRef(view)
   latest.current = view
-  const pendingJump = useRef<SearchResult | null>(null)
+  const pendingJump = useRef<MessageLocation | null>(null)
+  // A slower history request must not replace a newer jump or a different conversation.
+  const position = useRef(0)
 
   useEffect(() => {
     if (!id || !api) return
+    const request = ++position.current
     let alive = true
     const jump = pendingJump.current?.conversationId === id ? pendingJump.current : null
     pendingJump.current = null
@@ -180,7 +183,7 @@ export function useConversation(id: string, onError: (error: unknown) => void) {
     api
       .history(id, jump ? jump.seq + 1 : undefined)
       .then((page) => {
-        if (!alive) return
+        if (!alive || request !== position.current) return
         setView({
           ...blank(id),
           messages: page.messages,
@@ -194,12 +197,22 @@ export function useConversation(id: string, onError: (error: unknown) => void) {
       .catch((error) => alive && onError(error))
     const refresh = coalesced(async () => {
       const current = latest.current
-      if (current.id !== id || current.history || !current.loaded) return
+      const at = position.current
+      if (current.id !== id || !current.loaded) return
+      // A completed old transfer can disappear from the recent snapshot. Refresh the
+      // attachment states at the search position without following newer messages.
+      const anchor = current.history ? current.messages.at(-1) : undefined
+      if (
+        current.history &&
+        !anchor?.attachments.some((file) => current.transfers.get(file.id)?.state !== 'complete')
+      )
+        return
       try {
-        const page = await api.history(id)
-        if (!alive) return
+        const page = await api.history(id, anchor ? anchor.seq + 1 : undefined)
+        if (!alive || at !== position.current) return
         setView((v) => {
-          if (v.id !== id || v.history) return v
+          if (v.id !== id || v.history !== current.history) return v
+          if (v.history) return { ...v, transfers: withTransfers(v.transfers, page) }
           const first = page.messages[0]
           // A full page that starts after everything loaded would leave a gap: start over.
           const gap = first && page.messages.length === PAGE && first.seq > (v.messages.at(-1)?.seq ?? 0)
@@ -224,11 +237,13 @@ export function useConversation(id: string, onError: (error: unknown) => void) {
 
   const loadOlder = useCallback(async () => {
     const first = latest.current.messages[0]
+    const at = position.current
     if (!first) return
     try {
       const page = await api.history(id, first.seq)
+      if (at !== position.current) return
       setView((v) =>
-        v.id !== id
+        v.id !== id || v.messages[0]?.seq !== first.seq
           ? v
           : {
               ...v,
@@ -242,45 +257,43 @@ export function useConversation(id: string, onError: (error: unknown) => void) {
     }
   }, [id, onError])
 
-  /** Shows a search result; for another conversation, call before selecting it. */
-  const jumpTo = useCallback(
-    async (result: SearchResult) => {
-      if (result.conversationId !== id) {
-        pendingJump.current = result
-        return
-      }
+  // An async action in the previous chat may finish after the user has switched.
+  const showPage = useCallback(
+    async (target?: MessageLocation) => {
+      if (latest.current.id !== id) return
+      const request = ++position.current
       try {
-        const page = await api.history(id, result.seq + 1)
-        setView((v) => ({
-          ...v,
-          messages: page.messages,
-          transfers: withTransfers(v.transfers, page),
-          hasOlder: page.messages.length === PAGE,
-          history: true,
-          highlight: result.id
-        }))
+        const page = await api.history(id, target ? target.seq + 1 : undefined)
+        if (request !== position.current) return
+        setView((v) =>
+          v.id !== id
+            ? v
+            : {
+                ...v,
+                loaded: true,
+                messages: page.messages,
+                transfers: withTransfers(new Map(), page),
+                hasOlder: page.messages.length === PAGE,
+                history: Boolean(target),
+                highlight: target?.id ?? ''
+              }
+        )
       } catch (error) {
-        onError(error)
+        if (request === position.current) onError(error)
       }
     },
     [id, onError]
   )
 
-  const backToLatest = useCallback(async () => {
-    try {
-      const page = await api.history(id)
-      setView((v) => ({
-        ...v,
-        messages: page.messages,
-        transfers: withTransfers(v.transfers, page),
-        hasOlder: page.messages.length === PAGE,
-        history: false,
-        highlight: ''
-      }))
-    } catch (error) {
-      onError(error)
-    }
-  }, [id, onError])
+  /** For a global result in another conversation, call before selecting it. */
+  const jumpTo = useCallback(
+    (result: MessageLocation) => {
+      if (result.conversationId !== id) pendingJump.current = result
+      else void showPage(result)
+    },
+    [id, showPage]
+  )
+  const backToLatest = useCallback(() => showPage(), [showPage])
 
   /** Drops a message deleted on this device. */
   const remove = useCallback(

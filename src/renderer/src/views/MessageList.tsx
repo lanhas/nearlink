@@ -2,7 +2,7 @@ import { memo } from 'react'
 import { Check, Clock3 } from 'lucide-react'
 import type { Message, Peer, Profile, Transfer } from '../../../shared/types'
 import { day, time } from '../lib/format'
-import { linkify } from '../lib/linkify'
+import { linkify } from '../../../shared/linkify'
 import { Avatar } from '../components/ui'
 import { FileCard, type FileAction } from '../components/FileCard'
 

@@ -2,8 +2,11 @@ import { useEffect, useId, useRef, type CSSProperties, type ReactNode } from 're
 import {
   FileArchive,
   FileAudio,
+  FileChartColumn,
   FileCode,
+  FileCog,
   FileImage,
+  FileSpreadsheet,
   FileText,
   FileVideo,
   File as FileGeneric,
@@ -12,7 +15,8 @@ import {
   Monitor,
   X
 } from 'lucide-react'
-import { IMAGE_TYPES, type Platform, type Profile } from '../../../shared/types'
+import type { Platform, Profile } from '../../../shared/types'
+import { fileType } from '../../../shared/fileType'
 
 export function Mark({ size = 26 }: { size?: number }) {
   return (
@@ -81,16 +85,19 @@ export function Empty({ icon, title, children }: { icon: ReactNode; title: strin
 
 /** File type icon and tint class for an attachment. */
 export function fileKind(mime: string, name: string): { Icon: typeof FileText; tone: string } {
-  if (IMAGE_TYPES.has(mime) || mime.startsWith('image/')) return { Icon: FileImage, tone: 'image' }
-  if (mime.startsWith('video/')) return { Icon: FileVideo, tone: 'video' }
-  if (mime.startsWith('audio/')) return { Icon: FileAudio, tone: 'audio' }
-  if (mime === 'application/pdf') return { Icon: FileText, tone: 'pdf' }
-  if (/\.(zip|rar|7z|tar|gz|tgz|bz2|xz|zst|deb|rpm|dmg|iso|appimage)$/i.test(name))
+  const type = fileType(mime, name)
+  if (type === 'image') return { Icon: FileImage, tone: 'image' }
+  if (type === 'video') return { Icon: FileVideo, tone: 'video' }
+  if (type === 'audio') return { Icon: FileAudio, tone: 'audio' }
+  if (mime === 'application/pdf' || /\.pdf$/i.test(name)) return { Icon: FileText, tone: 'pdf' }
+  if (type === 'archive' || /\.(deb|rpm|dmg|appimage)$/i.test(name))
     return { Icon: FileArchive, tone: 'archive' }
   if (/\.(js|ts|tsx|jsx|py|rs|go|c|cpp|h|java|kt|swift|sh|json|ya?ml|toml|html|css)$/i.test(name))
     return { Icon: FileCode, tone: 'code' }
-  if (mime.startsWith('text/') || /\.(docx?|xlsx?|pptx?|odt|ods|md|txt|rtf|csv)$/i.test(name))
-    return { Icon: FileText, tone: 'doc' }
+  if (type === 'sheet') return { Icon: FileSpreadsheet, tone: 'doc' }
+  if (type === 'slides') return { Icon: FileChartColumn, tone: 'doc' }
+  if (type === 'executable') return { Icon: FileCog, tone: 'other' }
+  if (type === 'document') return { Icon: FileText, tone: 'doc' }
   return { Icon: FileGeneric, tone: 'other' }
 }
 export function FileIcon({ mime, name, size = 20 }: { mime: string; name: string; size?: number }) {

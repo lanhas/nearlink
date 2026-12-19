@@ -917,6 +917,221 @@
   color: var(--muted);
 }
 
+.detail-find {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 0 20px 18px;
+  padding: 9px 12px;
+  width: calc(100% - 40px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+  color: var(--accent-text);
+  font-size: var(--text-md);
+  font-weight: 500;
+}
+.detail-find:hover {
+  border-color: var(--line-strong);
+}
+.detail-find kbd {
+  margin-left: auto;
+}
+.workspace:has(> .record-search) {
+  --details-width: 340px;
+}
+.record-search {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.record-search .details-head {
+  flex: none;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 0 14px;
+  font-size: var(--text-base);
+  color: var(--text);
+}
+.record-search .details-head span {
+  flex: 1;
+}
+.record-tools {
+  padding: 0 16px;
+  border-bottom: 1px solid var(--line);
+}
+.record-tools .search-field {
+  height: 36px;
+  padding: 0 7px 0 11px;
+  gap: 7px;
+  border-radius: var(--radius);
+}
+.record-tools .search-field input {
+  min-width: 0;
+  font-size: var(--text-md);
+}
+.record-tools .tabs {
+  margin: 16px 0 12px;
+  justify-content: space-between;
+  gap: 0;
+}
+.record-tools .tabs button {
+  padding: 0 9px 10px;
+}
+.record-tools .tabs button.selected {
+  font-weight: 600;
+  color: var(--accent-text);
+}
+.record-filters {
+  display: flex;
+  gap: 6px;
+}
+.record-filters select,
+.record-filters input {
+  min-width: 0;
+  height: 30px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--sub);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+.record-filters select {
+  flex: 1;
+  text-overflow: ellipsis;
+}
+.record-filters .record-type {
+  flex: 0 0 94px;
+}
+.record-date {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.record-date input {
+  width: 122px;
+}
+.record-date span {
+  position: absolute;
+  padding: 0 9px;
+  pointer-events: none;
+  color: var(--sub);
+  font-size: var(--text-sm);
+}
+.record-date:not(:focus-within) span + input::-webkit-datetime-edit {
+  visibility: hidden;
+}
+.record-date:focus-within span {
+  visibility: hidden;
+}
+.record-filters select:hover,
+.record-filters input:hover {
+  border-color: var(--line-strong);
+}
+.record-summary,
+.record-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+.record-summary {
+  height: 36px;
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+.record-results {
+  min-height: 0;
+  flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 16px 16px;
+}
+.record-results .older-button {
+  display: block;
+  margin: 14px auto;
+}
+.record-item {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.record-item.selected {
+  background: var(--selected);
+  box-shadow:
+    16px 0 var(--selected),
+    -16px 0 var(--selected);
+}
+.record-meta strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  font-size: var(--text-sm);
+  color: var(--sub);
+}
+.record-meta time {
+  flex: none;
+}
+.record-message {
+  display: block;
+  width: calc(100% + 16px);
+  margin: -6px -8px;
+  padding: 6px 8px;
+  border-radius: var(--radius);
+  text-align: left;
+}
+.record-message:hover {
+  background: var(--hover);
+}
+.record-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  margin-top: 5px;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: var(--text-md);
+}
+.record-reference {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 5px;
+  color: var(--accent-text);
+  font-size: var(--text-sm);
+}
+.record-reference span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.record-file {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.record-item .record-file {
+  margin-top: 4px;
+}
+.record-file .shared-file {
+  flex: 1;
+  min-width: 0;
+}
+.record-file .file-icon {
+  position: relative;
+  overflow: hidden;
+}
+.record-file img {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
 /* Pages */
 .page-main {
   grid-column: 3 / -1;

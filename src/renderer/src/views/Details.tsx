@@ -1,7 +1,13 @@
-import { ChevronRight, Copy, FolderOpen, Hash, ShieldCheck, X } from 'lucide-react'
-import type { Conversation, Peer, Snapshot, Transfer } from '../../../shared/types'
-import { bytes, lastSeen, platformName } from '../lib/format'
-import { Avatar, FileIcon, fileKind } from '../components/ui'
+import { useMemo, type RefObject } from 'react'
+import { ChevronRight, Copy, FolderOpen, Hash, Search, ShieldCheck, X } from 'lucide-react'
+import type { Conversation, ConversationHit, ConversationSearch, Peer, Snapshot } from '../../../shared/types'
+import { api } from '../lib/api'
+import { lastSeen, modifierKey, platformName } from '../lib/format'
+import { Avatar, Loading } from '../components/ui'
+import { useRecords } from '../hooks/records'
+import { FileResult, RecordSearch } from './RecordSearch'
+
+export type DetailsView = 'info' | ConversationSearch['tab'] | null
 
 /** Groups a SHA-256 fingerprint for comparing by eye. */
 const fingerprint = (id: string): string => id.match(/.{1,8}/g)!.join(' ')
@@ -10,8 +16,11 @@ export function DetailsPanel({
   snapshot,
   conversation,
   peer,
-  shared,
-  close,
+  mode,
+  setMode,
+  searchInput,
+  removed,
+  highlight,
   reveal,
   locate,
   copy
@@ -19,19 +28,44 @@ export function DetailsPanel({
   snapshot: Snapshot
   conversation: Conversation
   peer?: Peer
-  shared: Transfer[]
-  close: () => void
-  reveal: (file: Transfer) => void
-  locate: (file: Transfer) => void
+  mode: NonNullable<DetailsView>
+  setMode: (mode: DetailsView) => void
+  searchInput: RefObject<HTMLInputElement | null>
+  removed: string
+  highlight: string
+  reveal: (fileId: string) => void
+  locate: (hit: ConversationHit, fileId?: string) => void
   copy: (text: string, notice: string) => void
 }) {
+  // Transfer progress and presence updates should not repeat a full history search.
+  const revision = [conversation.lastSeq, removed, snapshot.transferStats.received].join(':')
+  if (mode !== 'info')
+    return (
+      <RecordSearch
+        conversation={conversation}
+        snapshot={snapshot}
+        tab={mode}
+        setMode={setMode}
+        input={searchInput}
+        revision={revision}
+        selected={highlight}
+        locate={locate}
+        reveal={reveal}
+      />
+    )
+
   const self = conversation.kind === 'self'
   const group = conversation.kind === 'group'
   return (
     <aside className="details-panel" aria-label="会话详情">
       <div className="details-head">
         <span>会话详情</span>
-        <button className="icon-button small" title="关闭详情" aria-label="关闭详情" onClick={close}>
+        <button
+          className="icon-button small"
+          title="关闭详情"
+          aria-label="关闭详情"
+          onClick={() => setMode(null)}
+        >
           <X size={16} />
         </button>
       </div>
@@ -52,6 +86,18 @@ export function DetailsPanel({
               : peer?.status || (peer?.online ? '在线' : peer ? lastSeen(peer.lastSeen) : '')}
         </p>
       </div>
+      <button className="detail-find" aria-label="查找聊天记录" onClick={() => setMode('all')}>
+        <Search size={16} />
+        查找聊天记录
+        <kbd>{modifierKey(api.platform)} F</kbd>
+      </button>
+      <SharedFiles
+        id={conversation.id}
+        revision={revision}
+        showAll={() => setMode('files')}
+        reveal={reveal}
+        locate={locate}
+      />
       {group && (
         <section className="detail-section">
           <h4>
@@ -101,39 +147,6 @@ export function DetailsPanel({
           </dl>
         </section>
       )}
-      <section className="detail-section">
-        <h4>
-          共享文件<span>{shared.length}</span>
-        </h4>
-        {shared.slice(0, 6).map((file) => (
-          <button
-            className="shared-file"
-            key={file.id}
-            title={file.state === 'complete' || file.direction === 'send' ? '在文件夹中显示' : '定位到消息'}
-            onClick={() =>
-              file.state === 'complete' || file.direction === 'send' ? reveal(file) : locate(file)
-            }
-          >
-            <span className={'file-icon small tone-' + fileKind(file.mime, file.name).tone}>
-              <FileIcon mime={file.mime} name={file.name} size={16} />
-            </span>
-            <span className="shared-file-text">
-              <strong>{file.name}</strong>
-              <small>
-                {bytes(file.size)}
-                {file.direction === 'receive' && file.state !== 'complete' ? ' · 未接收' : ''}
-              </small>
-            </span>
-            <ChevronRight size={14} />
-          </button>
-        ))}
-        {!shared.length && (
-          <div className="detail-empty">
-            <FolderOpen size={18} />
-            <span>这里会列出会话中的文件</span>
-          </div>
-        )}
-      </section>
       {peer && !group && (
         <section className="detail-section">
           <h4>
@@ -152,5 +165,52 @@ export function DetailsPanel({
         </section>
       )}
     </aside>
+  )
+}
+
+function SharedFiles({
+  id,
+  revision,
+  showAll,
+  reveal,
+  locate
+}: {
+  id: string
+  revision: string
+  showAll: () => void
+  reveal: (fileId: string) => void
+  locate: (hit: ConversationHit, fileId?: string) => void
+}) {
+  const request = useMemo(() => ({ conversationId: id, tab: 'files' as const, query: '' }), [id])
+  const { page, busy, error, retry } = useRecords(request, revision)
+  const shared = page?.results.flatMap((hit) => hit.attachments.map((file) => ({ hit, file }))) ?? []
+  return (
+    <section className="detail-section">
+      <h4>
+        共享文件
+        <button className="text-link small" aria-label="查看全部文件" onClick={showAll}>
+          查看全部{page && ` (${page.totalFiles})`} <ChevronRight size={14} />
+        </button>
+      </h4>
+      {shared.slice(0, 6).map(({ hit, file }) => (
+        <FileResult preview key={file.id} file={file} locate={() => locate(hit, file.id)} reveal={reveal} />
+      ))}
+      {!page && busy && (
+        <div className="detail-empty">
+          <Loading />
+        </div>
+      )}
+      {error && (
+        <button className="text-link small" title={error} onClick={retry}>
+          加载失败，重试
+        </button>
+      )}
+      {page && !shared.length && (
+        <div className="detail-empty">
+          <FolderOpen size={18} />
+          <span>这里会列出会话中的文件</span>
+        </div>
+      )}
+    </section>
   )
 }

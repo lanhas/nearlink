@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import type { DraftFile, ProfileUpdate, Snapshot } from '../shared/types'
-import { idSchema } from '../shared/validation'
+import { conversationSearchSchema, idSchema } from '../shared/validation'
 import { mimeType } from './core/files'
 import { fileMessage } from './core/tree'
 import type { LanNode } from './core/node'
@@ -412,4 +412,7 @@ export function wireIPC(context: IpcContext): void {
     void shell.openPath(app.getPath('userData'))
   })
   handle('search', (query: string) => node().store.search(z.string().max(200).parse(query)))
+  handle('search-conversation', (request: unknown) =>
+    node().store.searchConversation(conversationSearchSchema.parse(request))
+  )
 }

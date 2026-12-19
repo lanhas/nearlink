@@ -821,6 +821,7 @@ input::placeholder {
   font-size: var(--text-xs);
   color: var(--muted);
 }
+.record-results mark,
 .search-result mark {
   padding: 0 1px;
   border-radius: 3px;

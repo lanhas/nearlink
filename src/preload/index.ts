@@ -77,6 +77,7 @@ const api: NearlinkAPI = {
   deleteMessage: (messageId) => invoke('delete-message', messageId),
   openData: () => invoke('open-data'),
   search: (query) => invoke('search', query),
+  searchConversation: (request) => invoke('search-conversation', request),
   onChange: (listener) => subscribe('changed', listener),
   onOpenConversation: (listener) => subscribe('open-conversation', listener),
   platform: (['darwin', 'win32'].includes(process.platform) ? process.platform : 'linux') as Platform

@@ -1,3 +1,5 @@
+import type { FileType } from './fileType'
+
 export type Platform = 'darwin' | 'win32' | 'linux'
 
 export interface Profile {
@@ -25,6 +27,8 @@ export interface Conversation {
   createdBy: string
   createdAt: number
   unread: number
+  /** Local sequence, independent of the sending device's clock. Zero for an empty conversation. */
+  lastSeq: number
   lastText: string
   lastSenderId: string
   updatedAt: number
@@ -130,6 +134,33 @@ export interface DraftFile {
 export interface SearchResult extends Message {
   conversationTitle: string
 }
+
+export interface ConversationSearch {
+  conversationId: string
+  tab: 'all' | 'files' | 'media' | 'links'
+  query: string
+  fileType?: FileType
+  senderId?: string
+  /** Inclusive start and exclusive end in milliseconds. */
+  from?: number
+  until?: number
+  /** Exclusive message sequence cursor for older results. */
+  before?: number
+}
+export type ConversationFile = Pick<Transfer, 'id' | 'name' | 'mime' | 'size' | 'state' | 'direction'>
+export interface ConversationHit extends Pick<
+  Message,
+  'id' | 'seq' | 'conversationId' | 'senderId' | 'createdAt' | 'text'
+> {
+  attachments: ConversationFile[]
+}
+export interface ConversationPage {
+  results: ConversationHit[]
+  hasMore: boolean
+  /** Number of attachments across the conversation, on the unfiltered first files page. */
+  totalFiles?: number
+}
+
 export interface ProfileUpdate {
   name: string
   deviceName: string
@@ -377,6 +408,7 @@ export interface NearlinkAPI {
   deleteMessage(messageId: string): Promise<boolean>
   openData(): Promise<void>
   search(query: string): Promise<SearchResult[]>
+  searchConversation(request: ConversationSearch): Promise<ConversationPage>
   onChange(listener: () => void): () => void
   onOpenConversation(listener: (id: string) => void): () => void
   platform: Platform

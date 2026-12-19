@@ -10,14 +10,21 @@ import {
   type Transfer
 } from '../../../shared/types'
 import { api } from '../lib/api'
-import { lastSeen, platformName } from '../lib/format'
+import { lastSeen, modifierKey, platformName } from '../lib/format'
 import type { useConversation } from '../hooks/data'
 import { Avatar, Loading, Mark } from '../components/ui'
 import type { FileAction } from '../components/FileCard'
 import { MessageList, type MessageTarget } from './MessageList'
 import { Composer, EMPTY_DRAFT, pastedKind, type Draft } from './Composer'
-import { DetailsPanel } from './Details'
+import { DetailsPanel, type DetailsView } from './Details'
 import { ForwardModal } from '../modals/Dialogs'
+
+function scrollToMessage(id: string, fileId?: string) {
+  const message = document.getElementById('message-' + id)
+  const attachment = fileId && message?.querySelector(`[data-file="${CSS.escape(fileId)}"]`)
+  const target = attachment || message
+  target?.scrollIntoView({ block: 'center' })
+}
 
 export function ChatView({
   snapshot,
@@ -29,7 +36,6 @@ export function ChatView({
   addFiles,
   details,
   setDetails,
-  openSearch,
   action,
   preview,
   notify,
@@ -42,9 +48,8 @@ export function ChatView({
   draft: Draft
   setDraft: (id: string, patch: Partial<Draft>) => void
   addFiles: (id: string, files: DraftFile[]) => void
-  details: boolean
-  setDetails: (open: boolean) => void
-  openSearch: () => void
+  details: DetailsView
+  setDetails: (view: DetailsView) => void
   action: (name: FileAction, id: string) => void
   preview: (file: Transfer) => void
   notify: (message: string, tone?: 'info' | 'success' | 'error') => void
@@ -55,11 +60,14 @@ export function ChatView({
   const scroller = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
+  const searchInput = useRef<HTMLInputElement>(null)
+  const targetFile = useRef<string>(undefined)
   const stick = useRef(true)
   const restore = useRef<{ height: number; top: number } | null>(null)
   const [away, setAway] = useState(false)
   const [sending, setSending] = useState('')
   const [forwarding, setForwarding] = useState<Message | null>(null)
+  const [removed, setRemoved] = useState('')
 
   const peers = useMemo(() => new Map(snapshot.peers.map((p) => [p.id, p])), [snapshot.peers])
   const recent = useMemo(() => new Map(snapshot.transfers.map((f) => [f.id, f])), [snapshot.transfers])
@@ -74,9 +82,33 @@ export function ChatView({
 
   useLayoutEffect(() => {
     stick.current = true
+    restore.current = null
     setAway(false)
-    input.current?.focus()
+    if (!searchInput.current) input.current?.focus()
   }, [id])
+  const openSearch = useCallback(() => {
+    if (searchInput.current) {
+      searchInput.current.focus()
+      searchInput.current.select()
+    } else setDetails('all')
+  }, [setDetails])
+  useEffect(() => {
+    if (!visible || forwarding) return
+    const find = (event: KeyboardEvent) => {
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === 'f' &&
+        !document.querySelector('[aria-modal="true"]')
+      ) {
+        event.preventDefault()
+        openSearch()
+      }
+    }
+    window.addEventListener('keydown', find)
+    return () => window.removeEventListener('keydown', find)
+  }, [visible, forwarding, openSearch])
   useLayoutEffect(() => {
     const element = scroller.current
     if (!element) return
@@ -98,10 +130,10 @@ export function ChatView({
   useEffect(() => {
     if (!view.highlight || !view.loaded) return
     stick.current = false
-    const timer = setTimeout(
-      () => document.getElementById('message-' + view.highlight)?.scrollIntoView({ block: 'center' }),
-      40
-    )
+    const timer = setTimeout(() => {
+      scrollToMessage(view.highlight, targetFile.current)
+      targetFile.current = undefined
+    }, 40)
     return () => clearTimeout(timer)
   }, [view.highlight, view.loaded])
 
@@ -228,20 +260,18 @@ export function ChatView({
       else if (choice === 'delete')
         void api
           .deleteMessage(message.id)
-          .then((deleted) => deleted && remove(message.id))
+          .then((deleted) => {
+            if (deleted) {
+              remove(message.id)
+              setRemoved(message.id)
+            }
+          })
           .catch(fail)
     },
     [fileFor, copy, openLink, action, notify, fail, remove]
   )
 
-  const shared = useMemo(
-    () =>
-      view.messages
-        .flatMap((m) => m.attachments.map((a) => fileFor(a.id)))
-        .filter((f): f is Transfer => Boolean(f))
-        .reverse(),
-    [view.messages, fileFor]
-  )
+  const searching = details !== null && details !== 'info'
   const online = others.filter((m) => peers.get(m)?.online).length
 
   return (
@@ -277,15 +307,21 @@ export function ChatView({
             </div>
           </div>
           <div className="header-actions">
-            <button className="icon-button" title="搜索" aria-label="搜索" onClick={openSearch}>
+            <button
+              className={'icon-button' + (searching ? ' is-on' : '')}
+              title={`搜索当前会话 (${modifierKey(api.platform)} F)`}
+              aria-label="搜索当前会话"
+              aria-pressed={searching}
+              onClick={openSearch}
+            >
               <Search size={18} />
             </button>
             <button
-              className={'icon-button' + (details ? ' is-on' : '')}
+              className={'icon-button' + (details === 'info' ? ' is-on' : '')}
               title="会话详情"
               aria-label="会话详情"
-              aria-pressed={details}
-              onClick={() => setDetails(!details)}
+              aria-pressed={details === 'info'}
+              onClick={() => setDetails(details === 'info' ? null : 'info')}
             >
               <PanelRight size={18} />
             </button>
@@ -404,17 +440,26 @@ export function ChatView({
       )}
       {details && (
         <DetailsPanel
+          key={id}
+          mode={details}
+          setMode={setDetails}
+          searchInput={searchInput}
           snapshot={snapshot}
           conversation={conversation}
           peer={peer}
-          shared={shared}
-          close={() => setDetails(false)}
-          reveal={(file) => action('reveal', file.id)}
-          locate={(file) => {
-            notify('在消息中接收此文件')
-            document
-              .getElementById('message-' + file.messageId)
-              ?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+          removed={removed}
+          highlight={view.highlight}
+          reveal={(fileId) => action('reveal', fileId)}
+          locate={(hit, fileId) => {
+            if (details === 'info') notify('在消息中接收此文件')
+            // In narrow windows the drawer would cover the message we just found.
+            if (matchMedia('(max-width: 1180px)').matches) setDetails(null)
+            restore.current = null
+            if (view.highlight === hit.id) scrollToMessage(hit.id, fileId)
+            else {
+              targetFile.current = fileId
+              history.jumpTo(hit)
+            }
           }}
           copy={copy}
         />

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ArrowRight, CircleHelp, FolderOpen, Forward, Hash, Paperclip, Search, Users } from 'lucide-react'
 import {
   DEFAULT_PORT,
@@ -9,6 +9,7 @@ import {
   type Transfer
 } from '../../../shared/types'
 import { api } from '../lib/api'
+import { highlight } from '../lib/highlight'
 import { bytes, day, time } from '../lib/format'
 import { Avatar, Loading, Mark, Modal } from '../components/ui'
 
@@ -191,21 +192,6 @@ export function GroupModal({
       </form>
     </Modal>
   )
-}
-
-/** Wraps case-insensitive matches of the query in <mark>. */
-function highlight(text: string, query: string): ReactNode {
-  const q = query.trim().toLowerCase()
-  if (!q) return text
-  const parts: ReactNode[] = []
-  const lower = text.toLowerCase()
-  let index = 0
-  for (let found = lower.indexOf(q); found >= 0 && parts.length < 40; found = lower.indexOf(q, index)) {
-    parts.push(text.slice(index, found), <mark key={found}>{text.slice(found, found + q.length)}</mark>)
-    index = found + q.length
-  }
-  parts.push(text.slice(index))
-  return parts
 }
 
 export function SearchModal({

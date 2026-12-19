@@ -14,6 +14,7 @@ import { Loading, Mark } from './components/ui'
 import type { FileAction } from './components/FileCard'
 import { Rail, Sidebar, type Panel, type View } from './views/Navigation'
 import { ChatView } from './views/Chat'
+import type { DetailsView } from './views/Details'
 import { EMPTY_DRAFT, type Draft } from './views/Composer'
 import { DevicesView } from './views/Devices'
 import { activeJob, FilesView } from './views/Files'
@@ -34,7 +35,7 @@ export default function App() {
   const [view, setView] = useState<View>('chat')
   const [selected, setSelected] = useState('')
   const [panel, setPanel] = useState<Panel>(null)
-  const [details, setDetails] = useState(false)
+  const [details, setDetails] = useState<DetailsView>(null)
   const [preview, setPreview] = useState<Transfer | null>(null)
   const [drafts, setDrafts] = useState<Record<string, Draft>>({})
   const [dragging, setDragging] = useState(false)
@@ -133,10 +134,11 @@ export default function App() {
   const openPeer = (peer: Peer): void => {
     void api.direct(peer.id).then(openConversation).catch(fail)
   }
-  const jump = async (result: SearchResult): Promise<void> => {
+  const jump = (result: SearchResult): void => {
     setPanel(null)
     setView('chat')
-    await history.jumpTo(result)
+    if (matchMedia('(max-width: 1180px)').matches) setDetails(null)
+    history.jumpTo(result)
     setSelected(result.conversationId)
   }
 
@@ -231,7 +233,6 @@ export default function App() {
             addFiles={addFiles}
             details={details}
             setDetails={setDetails}
-            openSearch={() => setPanel('search')}
             action={action}
             preview={setPreview}
             notify={show}
@@ -342,7 +343,7 @@ export default function App() {
           }}
         />
       )}
-      {panel === 'search' && <SearchModal close={close} fail={fail} jump={(result) => void jump(result)} />}
+      {panel === 'search' && <SearchModal close={close} fail={fail} jump={jump} />}
       {preview && (
         <ImagePreview
           file={preview}

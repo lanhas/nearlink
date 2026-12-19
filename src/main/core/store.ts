@@ -2,11 +2,16 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
+import { fileType } from '../../shared/fileType'
+import { linkify } from '../../shared/linkify'
 import {
   IMAGE_TYPES,
   type Attachment,
   type Conversation,
+  type ConversationFile,
   type ConversationInfo,
+  type ConversationPage,
+  type ConversationSearch,
   type Message,
   type Peer,
   type Profile,
@@ -46,6 +51,24 @@ export function attachmentSummary(attachments: Pick<Attachment, 'name' | 'mime'>
   const images = attachments.every((a) => IMAGE_TYPES.has(a.mime))
   const first = images ? '[图片]' : `[文件] ${attachments[0].name}`
   return attachments.length > 1 ? `${first} 等 ${attachments.length} 个` : first
+}
+
+function matchingFile(row: Row, request: ConversationSearch, query: string): ConversationFile | undefined {
+  if (!row.metadata) return
+  const { id, name, mime, size } = JSON.parse(row.metadata as string) as Attachment
+  if (query && !name.toLowerCase().includes(query)) return
+  if (request.tab === 'media' || request.fileType) {
+    const type = fileType(mime, name)
+    if (request.tab === 'media' ? type !== 'image' && type !== 'video' : type !== request.fileType) return
+  }
+  return {
+    id,
+    name,
+    mime,
+    size,
+    state: row.state as Transfer['state'],
+    direction: row.direction as Transfer['direction']
+  }
 }
 
 export class Store {
@@ -196,7 +219,7 @@ export class Store {
     const rows = this.sql(
       `SELECT c.*,
         (SELECT count(*) FROM messages u WHERE u.conversation_id=c.id AND u.seq>c.read_seq AND u.sender_id!=?) AS unread,
-        l.text AS last_text, l.attachments AS last_attachments, l.sender_id AS last_sender,
+        l.seq AS last_seq, l.text AS last_text, l.attachments AS last_attachments, l.sender_id AS last_sender,
         COALESCE(l.created_at, c.created_at) AS updated_at
       FROM conversations c
       LEFT JOIN messages l ON l.seq=(SELECT max(seq) FROM messages WHERE conversation_id=c.id)
@@ -213,6 +236,7 @@ export class Store {
         createdBy: r.created_by as string,
         createdAt: Number(r.created_at),
         unread: Number(r.unread),
+        lastSeq: Number(r.last_seq),
         lastText:
           (r.last_text as string | null) ||
           (r.last_attachments ? attachmentSummary(JSON.parse(r.last_attachments as string)) : ''),
@@ -286,6 +310,81 @@ export class Store {
       conversationTitle: titles.get(r.conversation_id as string) || '会话'
     }))
   }
+
+  /** Stream one conversation newest first. Page by message so a multi-file message is never split. */
+  searchConversation(request: ConversationSearch): ConversationPage {
+    const { conversationId, tab, senderId, from, until, before } = request
+    const query = request.query.trim().toLowerCase()
+    const filesOnly = tab === 'files' || tab === 'media'
+    // SQLite lower() handles ASCII only. Skip obvious misses for common queries,
+    // leaving other scripts to JavaScript's Unicode matching.
+    const keyword = /^[\x00-\x7f\p{Script=Han}]+$/u.test(query) ? query : null
+    const page: ConversationPage = { results: [], hasMore: false }
+    const rows = this.sql(
+      `SELECT m.seq, m.id, m.sender_id, m.created_at, CASE WHEN $files THEN '' ELSE m.text END AS text,
+              t.metadata, t.state, t.direction
+       FROM messages m LEFT JOIN transfers t ON t.message_id=m.id AND NOT $links
+       WHERE m.conversation_id=$id AND m.seq<$before
+         AND ($sender IS NULL OR m.sender_id=$sender)
+         AND ($from IS NULL OR m.created_at>=$from) AND ($until IS NULL OR m.created_at<$until)
+         AND (NOT $links OR instr(m.text, '://')>0)
+         AND (NOT $files OR m.attachments!='[]')
+         AND ($keyword IS NULL
+              OR (NOT $files AND instr(lower(m.text), $keyword)>0)
+              OR (t.metadata IS NOT NULL AND instr(lower(json_extract(t.metadata, '$.name')), $keyword)>0))
+       ORDER BY m.seq DESC`
+    ).iterate({
+      $id: conversationId,
+      $files: Number(filesOnly),
+      $links: Number(tab === 'links'),
+      $keyword: keyword,
+      $before: before ?? Number.MAX_SAFE_INTEGER,
+      $sender: senderId ?? null,
+      $from: from ?? null,
+      $until: until ?? null
+    })
+    for (const row of rows as Iterable<Row>) {
+      const text = row.text as string
+      const file = matchingFile(row, request, query)
+      if (!file && (filesOnly || (query && !text.toLowerCase().includes(query)))) continue
+      if (tab === 'links' && !linkify(text).some((segment) => segment.url)) continue
+
+      let hit = page.results.at(-1)
+      if (hit?.seq !== row.seq) {
+        if (page.results.length === 40) {
+          page.hasMore = true
+          break
+        }
+        hit = {
+          id: row.id as string,
+          seq: Number(row.seq),
+          conversationId,
+          senderId: row.sender_id as string,
+          createdAt: Number(row.created_at),
+          text,
+          attachments: []
+        }
+        page.results.push(hit)
+      }
+      if (file) hit.attachments.push(file)
+    }
+    if (
+      tab === 'files' &&
+      !query &&
+      !request.fileType &&
+      !senderId &&
+      from === undefined &&
+      until === undefined &&
+      !before
+    ) {
+      const count = this.sql(
+        'SELECT count(*) AS n FROM messages m JOIN transfers t ON t.message_id=m.id WHERE m.conversation_id=?'
+      ).get(conversationId) as Row
+      page.totalFiles = Number(count.n)
+    }
+    return page
+  }
+
   private insertMessage(message: WireMessage): void {
     this.sql(
       'INSERT INTO messages(id,conversation_id,sender_id,text,attachments,created_at) VALUES (?,?,?,?,?,?)'

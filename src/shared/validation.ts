@@ -1,6 +1,24 @@
 import { z } from 'zod'
+import { FILE_TYPES } from './fileType'
 
 export const idSchema = z.string().regex(/^[a-zA-Z0-9:_-]{1,160}$/)
+export const conversationSearchSchema = z
+  .strictObject({
+    conversationId: idSchema,
+    tab: z.enum(['all', 'files', 'media', 'links']),
+    query: z.string().max(200),
+    fileType: z.enum(FILE_TYPES).optional(),
+    senderId: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
+    from: z.number().int().optional(),
+    until: z.number().int().optional(),
+    before: z.number().int().positive().optional()
+  })
+  .refine((v) => v.from === undefined || v.until === undefined || v.from < v.until)
+  .refine((v) => !v.fileType || v.tab === 'files')
+
 export const profileSchema = z.object({
   id: z.string().regex(/^[a-f0-9]{64}$/),
   name: z.string().trim().min(1).max(48),
