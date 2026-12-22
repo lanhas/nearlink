@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:f
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { createRequire } from 'node:module'
 import { LanNode } from '../src/main/core/node'
+import type { FileJob } from '../src/shared/types'
 import sharp from 'sharp'
 import assert from 'node:assert/strict'
 import { windowsHelperArguments, windowsHelperPayload } from '../src/main/updater/helpers'
@@ -476,16 +477,27 @@ try {
   const share = clients[0].shares.add(study)
   clients[0].shares.update(share.id, { grants: { [desktop.profile.id]: 'write' } })
   const files = () => page.evaluate(() => window.nearlink.files.state())
-  const settled = async () => {
+  const completed = new Set<string>()
+  const settled = async (kind: FileJob['kind'], direction: FileJob['direction']) => {
+    // Permission checks can delay enqueueing. A queue of only previous jobs is not success.
+    let jobs: FileJob[] = []
     await expect
       .poll(
-        async () => (await files()).jobs.every((job) => ['done', 'failed', 'cancelled'].includes(job.state)),
-        {
-          timeout: 20_000
-        }
+        async () => {
+          jobs = (await files()).jobs
+          return (
+            jobs.some((job) => !completed.has(job.id)) &&
+            jobs.every((job) => ['done', 'failed', 'cancelled'].includes(job.state))
+          )
+        },
+        { timeout: 20_000, message: `waiting for a new ${kind} (${direction}) job to finish` }
       )
       .toBe(true)
-    const jobs = (await files()).jobs
+    const added = jobs.filter((job) => !completed.has(job.id))
+    assert.equal(added.length, 1)
+    assert.equal(added[0].kind, kind)
+    assert.equal(added[0].direction, direction)
+    completed.add(added[0].id)
     assert.deepEqual(
       jobs.filter((job) => job.state !== 'done' || job.failed),
       [],
@@ -523,11 +535,11 @@ try {
 
   await left.getByRole('row', { name: /assets/ }).click()
   await page.getByRole('button', { name: '上传', exact: true }).click()
-  await settled()
+  await settled('upload', 'push')
   await expect(right.getByRole('row', { name: /assets/ })).toBeVisible()
   assert.equal(await read(study, 'assets/logo.svg'), await read(laptop, 'assets/logo.svg'))
   await right.getByRole('row', { name: /design\.fig/ }).dblclick()
-  await settled()
+  await settled('download', 'pull')
   await expect(left.getByRole('row', { name: /design\.fig/ })).toBeVisible()
   assert.equal(await read(laptop, 'design.fig'), 'a design file kept on the study PC\n')
   await right.getByRole('row', { name: /src/ }).dblclick()
@@ -577,7 +589,7 @@ try {
   await settle()
   if (!packaged) await page.screenshot({ path: 'docs/assets/sync-review.png' })
   await review.getByRole('button', { name: '继续同步', exact: true }).click()
-  await settled()
+  await settled('sync', 'push')
   const tree = async (root: string) =>
     (await readdir(root, { recursive: true, withFileTypes: true }))
       .filter((entry) => entry.isFile())
@@ -594,7 +606,7 @@ try {
   await put(laptop, 'src/new.ts', 'export const fresh = true\n')
   await rm(join(laptop, 'docs/notes.md'))
   await card.getByRole('button', { name: '同步到 书房工作站', exact: true }).click()
-  await settled()
+  await settled('sync', 'push')
   await expect(page.getByRole('dialog')).toHaveCount(0)
   assert.equal(await read(study, 'src/main.ts'), 'export const answer = 43\n')
   assert.equal(await read(study, 'src/new.ts'), 'export const fresh = true\n')
@@ -606,7 +618,7 @@ try {
   await put(study, 'src/extra.ts', 'export const extra = 1\n')
   await card.getByRole('radio', { name: '书房工作站 → 本机', exact: true }).click()
   await card.getByRole('button', { name: '同步到本机', exact: true }).click()
-  await settled()
+  await settled('sync', 'pull')
   assert.equal(await read(laptop, 'README.md'), '# code\nEdited on the study PC.\n')
   assert.equal(await read(laptop, 'src/extra.ts'), 'export const extra = 1\n')
   assert.deepEqual(await tree(laptop), await tree(study))

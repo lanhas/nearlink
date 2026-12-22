@@ -281,9 +281,12 @@ export async function checkSyncCard(page: Page) {
     window.mockMissing = false
     window.mockWritable = true
     let changed = ''
+    let savedDirection: 'pull' | 'push' = 'pull'
     files.state = async () => {
       const data = await old.state()
       const pair = data.pairs[0]
+      pair.direction = savedDirection
+      pair.revision = (savedDirection === 'pull' ? '1' : '2').repeat(64)
       if (changed === 'deleted') data.pairs = []
       else if (changed === 'excludes') pair.excludes = ['new rule']
       else if (changed === 'direction') pair.direction = 'push'
@@ -293,8 +296,9 @@ export async function checkSyncCard(page: Page) {
     }
     files.setDirection = async (id, direction, revision) => {
       const current = (await files.state()).pairs.find((p) => p.id === id)
+      if (id !== 'p' || revision !== current?.revision) throw Error('unexpected pair revision')
+      savedDirection = direction
       actions.push('save ' + direction + ' ' + current?.share)
-      if (id !== 'p' || revision !== '1'.repeat(64)) throw Error('unexpected pair revision')
     }
     files.sync = async () => {
       actions.push('sync')
@@ -412,6 +416,11 @@ export async function checkSyncCard(page: Page) {
   await mock.evaluate((m) => m.resume())
   await expect(push).toHaveAttribute('aria-checked', 'true')
   expect(await actions()).toEqual(['save push r'])
+  // The save IPC completes before the main process publishes the new pair revision.
+  await expect(card.locator('.primary-button')).toBeDisabled()
+  await expect(edit).toBeDisabled()
+  await page.evaluate(() => window.mockFilesChanged())
+  await expect(card.getByRole('button', { name: '同步到 书房电脑' })).toBeEnabled()
   await page.evaluate(() => {
     window.mockWritable = false
   })
@@ -421,6 +430,10 @@ export async function checkSyncCard(page: Page) {
   await pull.click()
   await expect(pull).toHaveAttribute('aria-checked', 'true')
   expect(await actions()).toEqual(['save push r', 'save pull r'])
+  await expect(card.locator('.primary-button')).toBeDisabled()
+  await page.evaluate(() => window.mockFilesChanged())
+  await expect(card.getByRole('button', { name: '同步到本机' })).toBeEnabled()
+  console.log('PASS: sync waits for the matching settings revision after a direction change')
 
   // A delayed refresh may not replace the selected peer or populate a closed editor.
   await mock.evaluate((m) => m.nextCheck('hold'))

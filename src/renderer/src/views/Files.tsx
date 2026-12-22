@@ -1339,13 +1339,15 @@ function PairCard({
   fail: (error: unknown) => void
 }) {
   const [direction, setDirection] = useState(pair.direction)
-  useEffect(() => setDirection(pair.direction), [pair.direction])
+  useEffect(() => setDirection(pair.direction), [pair.direction, pair.revision])
   const device = peer?.deviceName ?? '对方设备'
   const remotePath = [pair.shareName, ...(pair.remotePath ? pair.remotePath.split('/') : [])].join(' / ')
   const offline = !peer?.online
   const push = direction === 'push'
   const run = pair.lastRun
-  const [busy, setBusy] = useState(false)
+  const [checking, setChecking] = useState(false)
+  // setDirection can resolve before the files event delivers the matching revision.
+  const busy = checking || direction !== pair.direction
   const readOnly = permission === 'read'
   const missing = permission === 'missing'
   const blocked = offline || busy || missing || permission === 'checking'
@@ -1376,7 +1378,7 @@ function PairCard({
     if (mode !== 'refresh' && (missing || (value === 'push' && readOnly))) return
     if (mode === 'save' && value === direction) return
     const request = epoch.current
-    setBusy(true)
+    setChecking(true)
     try {
       // Cached grants are only for display. Check the exact share even for a direction-only save.
       const list = await api.files.shares(pair.peerId)
@@ -1392,7 +1394,7 @@ function PairCard({
     } catch (error) {
       if (request === epoch.current) fail(error)
     } finally {
-      setBusy(false)
+      setChecking(false)
     }
   }
   return (
