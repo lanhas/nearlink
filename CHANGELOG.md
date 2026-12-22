@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1 — 2026-12-22
+
+- Search within a conversation by text, file name, sender or date and jump back to the matching message. Browse files, images, videos and links from the conversation sidebar.
+- Copy text across messages, review recipients and attachments before forwarding, and hide notification previews in Settings.
+- Filter both file panes independently and narrow the transfer list by name, sender, direction and status. Older messages retain their attachment status beyond the recent transfer list.
+- Verify images before saving and recheck attachments before forwarding. Improve transfer progress after retries and when several devices receive the same file.
+- Keep the selected shared folder when it goes offline. Recheck permissions and settings before syncing, and wait for a direction change to take effect before allowing another action.
+
 ## 0.3.0 — 2026-12-07
 
 - Files: a two-pane browser for folders other devices share. Upload, download, drag between panes, rename, delete and create folders, with a job queue that reports progress and per-item errors.
