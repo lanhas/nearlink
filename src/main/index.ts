@@ -3,6 +3,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { WireMessage } from '../shared/validation'
 import { LanNode } from './core/node'
+import { stopImageExports } from './core/media'
 import { attachmentSummary } from './core/store'
 import { applicationMenu, createTray, type DesktopActions } from './desktop'
 import { wireIPC } from './ipc'
@@ -82,9 +83,11 @@ function stopNode(): Promise<void> {
   clearTimeout(filesRefresh)
   refresh = filesRefresh = undefined
   stopping = true
-  return node!.stop().finally(() => {
-    stopped = true
-  })
+  return stopImageExports()
+    .then(() => node!.stop())
+    .finally(() => {
+      stopped = true
+    })
 }
 
 function scheduleRefresh(): void {
@@ -117,9 +120,14 @@ function notify(message: WireMessage): void {
   const peer = node!.store.peer(message.senderId)
   const conversation = node!.store.conversation(message.conversationId)
   const sender = peer?.name || '附近设备'
+  const preview = preferences.notificationPreviews
   const notification = new Notification({
-    title: conversation?.kind === 'group' ? `${conversation.title} · ${sender}` : sender,
-    body: message.text.slice(0, 150) || attachmentSummary(message.attachments),
+    title: preview
+      ? conversation?.kind === 'group'
+        ? `${conversation.title} · ${sender}`
+        : sender
+      : 'Nearlink',
+    body: preview ? message.text.slice(0, 150) || attachmentSummary(message.attachments) : '收到一条新消息',
     icon: iconPath,
     silent: true
   })

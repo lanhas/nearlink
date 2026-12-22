@@ -1,5 +1,5 @@
 import { memo } from 'react'
-import { Check, Clock3 } from 'lucide-react'
+import { Check, Clock3, Copy, Ellipsis } from 'lucide-react'
 import type { Message, Peer, Profile, Transfer } from '../../../shared/types'
 import { day, time } from '../lib/format'
 import { linkify } from '../../../shared/linkify'
@@ -15,6 +15,25 @@ export interface MessageTarget {
   link?: string
   /** The attachment under the pointer, or the only one. */
   file?: string
+}
+
+/** The range is ordered even when the user drags backwards across multiple messages. */
+function selectedText(row: HTMLElement): string {
+  const selection = window.getSelection()
+  const list = row.closest('.chat-content')
+  if (!selection?.rangeCount || selection.isCollapsed || !list) return ''
+  const range = selection.getRangeAt(0)
+  if (!list.contains(range.commonAncestorContainer) || !range.intersectsNode(row)) return ''
+  const parts: string[] = []
+  for (const text of list.querySelectorAll('.message-text, .file-info strong')) {
+    if (!range.intersectsNode(text)) continue
+    const part = document.createRange()
+    part.selectNodeContents(text)
+    if (text.contains(range.startContainer)) part.setStart(range.startContainer, range.startOffset)
+    if (text.contains(range.endContainer)) part.setEnd(range.endContainer, range.endOffset)
+    if (!part.collapsed) parts.push(part.toString())
+  }
+  return parts.length ? parts.join('\n') : selection.toString()
 }
 
 function MessageText({ text, openLink }: { text: string; openLink: (url: string) => void }) {
@@ -50,6 +69,10 @@ export const MessageList = memo(function MessageList({
   action,
   preview,
   menu,
+  copyText,
+  showCopied,
+  canCopy,
+  copied,
   openLink
 }: {
   messages: Message[]
@@ -60,6 +83,10 @@ export const MessageList = memo(function MessageList({
   action: (name: FileAction, id: string) => void
   preview: (file: Transfer) => void
   menu: (message: Message, target: MessageTarget) => void
+  copyText: (message: Message, text: string) => void
+  showCopied: (message: Message) => void
+  canCopy: (text: string) => boolean
+  copied: string
   openLink: (url: string) => void
 }) {
   return (
@@ -73,6 +100,8 @@ export const MessageList = memo(function MessageList({
           Math.abs(message.createdAt - previous.createdAt) < GROUP_GAP
         const mine = message.senderId === me.id
         const sender = mine ? me : peers.get(message.senderId)
+        const onlyFile = message.attachments.length === 1 ? message.attachments[0].id : undefined
+        const success = copied === message.id
         return (
           <div key={message.id} className="message-block">
             {newDay && (
@@ -83,20 +112,26 @@ export const MessageList = memo(function MessageList({
             <article
               id={'message-' + message.id}
               className={
-                'message-row' + (grouped ? ' grouped' : '') + (highlight === message.id ? ' highlight' : '')
+                'message-row' +
+                (mine ? ' mine' : '') +
+                (grouped ? ' grouped' : '') +
+                (highlight === message.id ? ' highlight' : '')
               }
+              onCopy={(event) => {
+                const text = selectedText(event.currentTarget)
+                if (!text) return
+                event.preventDefault()
+                if (!canCopy(text)) return
+                event.clipboardData.setData('text/plain', text)
+                showCopied(message)
+              }}
               onContextMenu={(event) => {
                 event.preventDefault()
                 const element = event.target as HTMLElement
-                const selection = window.getSelection()
-                const inside =
-                  selection && !selection.isCollapsed && event.currentTarget.contains(selection.anchorNode)
                 menu(message, {
-                  selection: inside ? selection.toString() : '',
+                  selection: selectedText(event.currentTarget),
                   link: element.closest('a')?.getAttribute('href') ?? undefined,
-                  file:
-                    element.closest<HTMLElement>('[data-file]')?.dataset.file ??
-                    (message.attachments.length === 1 ? message.attachments[0].id : undefined)
+                  file: element.closest<HTMLElement>('[data-file]')?.dataset.file ?? onlyFile
                 })
               }}
             >
@@ -111,21 +146,52 @@ export const MessageList = memo(function MessageList({
                 {!grouped && (
                   <div className="message-meta">
                     <strong>{sender?.name || '设备 ' + message.senderId.slice(0, 6)}</strong>
-                    {mine && <span className="tag">我</span>}
                     <time dateTime={new Date(message.createdAt).toISOString()}>
                       {time(message.createdAt)}
                     </time>
                   </div>
                 )}
-                {message.text && <MessageText text={message.text} openLink={openLink} />}
-                {message.attachments.length > 0 && (
-                  <div className="message-attachments">
-                    {message.attachments.map((a) => {
-                      const file = fileFor(a.id)
-                      return file && <FileCard key={a.id} file={file} action={action} preview={preview} />
-                    })}
+                <div className={'message-body' + (message.attachments.length > 1 ? ' bundle' : '')}>
+                  {message.text && <MessageText text={message.text} openLink={openLink} />}
+                  {message.attachments.length > 0 && (
+                    <div
+                      className="message-attachments"
+                      role="group"
+                      aria-label={`本条消息的 ${message.attachments.length} 个附件`}
+                    >
+                      {message.attachments.map((a) => {
+                        const file = fileFor(a.id)
+                        return file && <FileCard key={a.id} file={file} action={action} preview={preview} />
+                      })}
+                    </div>
+                  )}
+                  <div className={'message-actions' + (success ? ' copied' : '')}>
+                    {success && (
+                      <span role="status">
+                        <Check size={13} />
+                        已复制
+                      </span>
+                    )}
+                    {message.text && (
+                      <button
+                        className="icon-button small"
+                        aria-label="复制本条文字"
+                        title="复制本条文字"
+                        onClick={() => copyText(message, message.text)}
+                      >
+                        <Copy size={15} />
+                      </button>
+                    )}
+                    <button
+                      className="icon-button small"
+                      aria-label="更多消息操作"
+                      title="更多消息操作"
+                      onClick={() => menu(message, { selection: '', file: onlyFile })}
+                    >
+                      <Ellipsis size={16} />
+                    </button>
                   </div>
-                )}
+                </div>
                 {mine && message.delivery === 'pending' && (
                   <div className="delivery pending">
                     <Clock3 size={12} />

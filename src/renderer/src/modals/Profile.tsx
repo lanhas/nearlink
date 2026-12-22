@@ -25,11 +25,12 @@ export function ProfileModal({
   return (
     <Modal
       title="个人资料"
+      dismissible={!busy}
       subtitle="附近的设备会看到这些信息。"
       onClose={close}
       footer={
         <>
-          <button type="button" className="secondary-button" onClick={close}>
+          <button type="button" className="secondary-button" disabled={busy} onClick={close}>
             取消
           </button>
           <button className="primary-button" type="submit" form="profile-form" disabled={busy || !valid}>

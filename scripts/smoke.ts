@@ -416,13 +416,16 @@ try {
         '打开',
         process.platform === 'darwin' ? '在访达中显示' : '在文件夹中显示',
         '另存为…',
-        '转发…',
-        '删除'
+        '复制文件名',
+        '转发整条消息…',
+        '删除整条消息（含 1 个附件）'
       ])
     )
   await chooseMenu('转发…')
   await reply.locator('.message-text').click({ button: 'right' })
   await page.getByRole('dialog').locator('.forward-target').filter({ hasText: '随手记' }).click()
+  await expect(page.getByRole('dialog')).toContainText('转发给「随手记」')
+  await page.getByRole('button', { name: '确认转发', exact: true }).click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect
     .poll(
@@ -441,7 +444,7 @@ try {
   await chooseMenu('删除')
   await reply.locator('.message-text').click({ button: 'right' })
   await expect(reply).toHaveCount(0)
-  console.log('PASS: message context menu copies, forwards and deletes; no more hover copy button')
+  console.log('PASS: message context menu copies, forwards and deletes')
 
   // Files: the study PC (B) shares its code folder; this laptop (A) keeps its own copy in sync.
   const laptop = join(directory, 'laptop', 'code'),

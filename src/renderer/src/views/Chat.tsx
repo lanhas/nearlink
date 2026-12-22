@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, Hash, PanelRight, Search, Users } from 'lucide-react'
 import {
+  canPreviewImage,
   IMAGE_TYPES,
+  MAX_COPY_CHARS,
   type Conversation,
   type DraftFile,
   type MenuItem,
@@ -11,13 +13,12 @@ import {
 } from '../../../shared/types'
 import { api } from '../lib/api'
 import { lastSeen, modifierKey, platformName } from '../lib/format'
-import type { useConversation } from '../hooks/data'
+import { useChatTransfers, type useConversation } from '../hooks/data'
 import { Avatar, Loading, Mark } from '../components/ui'
 import type { FileAction } from '../components/FileCard'
 import { MessageList, type MessageTarget } from './MessageList'
 import { Composer, EMPTY_DRAFT, pastedKind, type Draft } from './Composer'
 import { DetailsPanel, type DetailsView } from './Details'
-import { ForwardModal } from '../modals/Dialogs'
 
 function scrollToMessage(id: string, fileId?: string) {
   const message = document.getElementById('message-' + id)
@@ -31,6 +32,7 @@ export function ChatView({
   conversation,
   history,
   visible,
+  forward,
   draft,
   setDraft,
   addFiles,
@@ -45,6 +47,7 @@ export function ChatView({
   conversation: Conversation
   history: ReturnType<typeof useConversation>
   visible: boolean
+  forward: (message: Message) => void
   draft: Draft
   setDraft: (id: string, patch: Partial<Draft>) => void
   addFiles: (id: string, files: DraftFile[]) => void
@@ -66,15 +69,46 @@ export function ChatView({
   const restore = useRef<{ height: number; top: number } | null>(null)
   const [away, setAway] = useState(false)
   const [sending, setSending] = useState('')
-  const [forwarding, setForwarding] = useState<Message | null>(null)
   const [removed, setRemoved] = useState('')
+  const [copied, setCopied] = useState<{ id: string }>()
+  useEffect(() => {
+    if (!copied) return
+    const timer = setTimeout(() => setCopied(undefined), 1600)
+    return () => clearTimeout(timer)
+  }, [copied])
+  const showCopied = useCallback(
+    (message: Message) => {
+      const row = document.getElementById('message-' + message.id)
+      const button = row?.querySelector('.message-actions')?.getBoundingClientRect()
+      const viewport = scroller.current?.getBoundingClientRect()
+      if (!button || !viewport || button.top < viewport.top + 20 || button.bottom > viewport.bottom)
+        notify('已复制', 'success')
+      else setCopied({ id: message.id })
+    },
+    [notify]
+  )
+  const canCopy = useCallback(
+    (text: string) => {
+      if (text.length <= MAX_COPY_CHARS) return true
+      notify('选中文字过长，请分段复制。', 'error')
+      return false
+    },
+    [notify]
+  )
+  const copyText = useCallback(
+    (message: Message, text: string) => {
+      if (!canCopy(text)) return
+      setCopied(undefined)
+      void api
+        .copy(text)
+        .then(() => showCopied(message))
+        .catch(fail)
+    },
+    [canCopy, fail, showCopied]
+  )
 
   const peers = useMemo(() => new Map(snapshot.peers.map((p) => [p.id, p])), [snapshot.peers])
-  const recent = useMemo(() => new Map(snapshot.transfers.map((f) => [f.id, f])), [snapshot.transfers])
-  const fileFor = useCallback(
-    (fileId: string) => recent.get(fileId) ?? view.transfers.get(fileId),
-    [recent, view.transfers]
-  )
+  const fileFor = useChatTransfers(view, snapshot.transfers, fail)
   const others = conversation.members.filter((m) => m !== snapshot.profile.id)
   const peer = conversation.kind === 'direct' ? peers.get(others[0]) : undefined
   const self = conversation.kind === 'self'
@@ -93,7 +127,7 @@ export function ChatView({
     } else setDetails('all')
   }, [setDetails])
   useEffect(() => {
-    if (!visible || forwarding) return
+    if (!visible) return
     const find = (event: KeyboardEvent) => {
       if (
         (event.ctrlKey || event.metaKey) &&
@@ -108,7 +142,7 @@ export function ChatView({
     }
     window.addEventListener('keydown', find)
     return () => window.removeEventListener('keydown', find)
-  }, [visible, forwarding, openSearch])
+  }, [visible, openSearch])
   useLayoutEffect(() => {
     const element = scroller.current
     if (!element) return
@@ -137,18 +171,33 @@ export function ChatView({
     return () => clearTimeout(timer)
   }, [view.highlight, view.loaded])
 
-  // Mark as read only while the conversation is actually on screen.
+  // Read only through the last rendered message. Scroll intent, keyboard focus and
+  // a visible route alone do not mean that the end of the conversation is on screen.
+  const lastSeq = view.messages.at(-1)?.seq
   useEffect(() => {
+    const el = scroller.current
+    if (!el || !visible || !view.loaded || view.history || !lastSeq) return
+    const narrow = matchMedia('(max-width: 1180px)')
     const read = () => {
-      if (visible && view.loaded && !view.history && document.hasFocus()) void api.read(id)
+      if (document.hidden || !document.hasFocus() || (details && narrow.matches)) return
+      if (el.clientHeight && el.scrollHeight - el.scrollTop - el.clientHeight <= 1)
+        void api.read(id, lastSeq).catch(fail)
     }
     read()
+    el.addEventListener('scroll', read)
+    narrow.addEventListener('change', read)
+    document.addEventListener('visibilitychange', read)
     window.addEventListener('focus', read)
-    return () => window.removeEventListener('focus', read)
-  }, [id, visible, view.loaded, view.history, view.messages])
+    return () => {
+      el.removeEventListener('scroll', read)
+      narrow.removeEventListener('change', read)
+      document.removeEventListener('visibilitychange', read)
+      window.removeEventListener('focus', read)
+    }
+  }, [id, visible, view.loaded, view.history, lastSeq, details, fail])
 
   const send = async (): Promise<void> => {
-    if ((!draft.text.trim() && !draft.files.length) || sending === id) return
+    if (!visible || (!draft.text.trim() && !draft.files.length) || sending === id) return
     setSending(id)
     try {
       await api.send(
@@ -188,9 +237,11 @@ export function ChatView({
     () =>
       void api
         .pasteImage()
-        .then((file) => file && addFiles(id, [file]))
+        .then((file) =>
+          file ? addFiles(id, [file]) : notify('无法读取剪贴板中的图片，请使用添加文件。', 'error')
+        )
         .catch(fail),
-    [id, addFiles, fail]
+    [id, addFiles, notify, fail]
   )
   // Files copied in a file manager can be pasted anywhere in the conversation, not only in the box.
   useEffect(() => {
@@ -218,14 +269,20 @@ export function ChatView({
       const file = target.file ? fileFor(target.file) : undefined
       const items: MenuItem[] = []
       if (target.selection) items.push({ id: 'copy-selection', label: '复制选中的文字' })
-      if (message.text) items.push({ id: 'copy', label: target.selection ? '复制全部文字' : '复制' })
+      if (message.text) items.push({ id: 'copy', label: target.selection ? '复制本条文字' : '复制' })
       if (target.link)
         items.push({ id: 'open-link', label: '打开链接' }, { id: 'copy-link', label: '复制链接' })
       if (file) {
         if (items.length) items.push({ type: 'separator' })
+        items.push({ id: 'copy-name', label: '复制文件名' })
         if (file.state === 'complete') {
           items.push({ id: 'open-file', label: '打开' })
-          if (IMAGE_TYPES.has(file.mime)) items.push({ id: 'copy-image', label: '复制图片' })
+          if (IMAGE_TYPES.has(file.mime))
+            items.push(
+              canPreviewImage(file)
+                ? { id: 'copy-image', label: '复制图片' }
+                : { id: 'copy-image', label: '图片过大，无法复制，请另存为', enabled: false }
+            )
           items.push(
             { id: 'reveal', label: api.platform === 'darwin' ? '在访达中显示' : '在文件夹中显示' },
             { id: 'save-as', label: '另存为…' }
@@ -239,24 +296,40 @@ export function ChatView({
       const ready = message.attachments.every((a) => fileFor(a.id)?.state === 'complete')
       if (items.length) items.push({ type: 'separator' })
       items.push(
-        { id: 'forward', label: ready ? '转发…' : '转发…（接收附件后可用）', enabled: ready },
+        {
+          id: 'forward',
+          label: ready
+            ? message.attachments.length
+              ? '转发整条消息…'
+              : '转发…'
+            : '转发整条消息（接收附件后可用）',
+          enabled: ready
+        },
         { type: 'separator' },
-        { id: 'delete', label: '删除' }
+        {
+          id: 'delete',
+          label: message.attachments.length
+            ? `删除整条消息（含 ${message.attachments.length} 个附件）`
+            : '删除'
+        }
       )
-      const choice = await api.menu(items)
-      const done = (notice: string) => () => notify(notice, 'success')
-      if (choice === 'copy-selection') copy(target.selection)
-      else if (choice === 'copy') copy(message.text)
+      const choice = await api.menu(items).catch(fail)
+      if (choice === 'copy-selection') copyText(message, target.selection)
+      else if (choice === 'copy') copyText(message, message.text)
+      else if (choice === 'copy-name' && file) copyText(message, file.name)
       else if (choice === 'open-link' && target.link) openLink(target.link)
-      else if (choice === 'copy-link' && target.link) copy(target.link, '链接已复制')
+      else if (choice === 'copy-link' && target.link) copyText(message, target.link)
       else if (choice === 'open-file' && file) void api.openFile(file.id).catch(fail)
-      else if (choice === 'copy-image' && file)
-        void api.copyImage(file.id).then(done('图片已复制')).catch(fail)
+      else if (choice === 'copy-image' && file && canPreviewImage(file))
+        void api
+          .copyImage(file.id)
+          .then(() => showCopied(message))
+          .catch(fail)
       else if (choice === 'reveal' && file) action('reveal', file.id)
       else if (choice === 'save-as' && file) action('saveAs', file.id)
       else if (choice === 'pause' && file) action('pause', file.id)
       else if (choice === 'receive' && file) action('receive', file.id)
-      else if (choice === 'forward') setForwarding(message)
+      else if (choice === 'forward') forward(message)
       else if (choice === 'delete')
         void api
           .deleteMessage(message.id)
@@ -268,7 +341,7 @@ export function ChatView({
           })
           .catch(fail)
     },
-    [fileFor, copy, openLink, action, notify, fail, remove]
+    [fileFor, copyText, openLink, action, fail, remove, showCopied, forward]
   )
 
   const searching = details !== null && details !== 'info'
@@ -300,7 +373,11 @@ export function ChatView({
                   <>
                     <i className={'status-dot' + (peer?.online ? ' online' : '')} aria-hidden="true" />
                     {peer?.online ? '在线' : peer ? lastSeen(peer.lastSeen) : '等待发现'}
-                    {peer && <> · {platformName(peer.platform)}</>}
+                    {peer && (
+                      <span title={peer.deviceName}>
+                        · {peer.deviceName} · {platformName(peer.platform)}
+                      </span>
+                    )}
                   </>
                 )}
               </p>
@@ -335,7 +412,7 @@ export function ChatView({
               const element = scroller.current!
               const distance = element.scrollHeight - element.scrollTop - element.clientHeight
               stick.current = distance < 80 && !view.history
-              setAway(distance > 480)
+              setAway(distance >= 80)
             }}
           >
             <div className="chat-content" ref={content}>
@@ -385,6 +462,10 @@ export function ChatView({
                   action={action}
                   preview={preview}
                   menu={menu}
+                  copyText={copyText}
+                  showCopied={showCopied}
+                  canCopy={canCopy}
+                  copied={copied?.id ?? ''}
                   openLink={openLink}
                 />
               )}
@@ -395,13 +476,13 @@ export function ChatView({
               className="latest-button"
               onClick={() => {
                 stick.current = true
-                setAway(false)
                 if (view.history) void backToLatest()
                 else scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: 'smooth' })
               }}
             >
               <ArrowDown size={14} />
               回到最新消息
+              {conversation.unread > 0 && <span className="count-badge">{conversation.unread}</span>}
             </button>
           )}
         </div>
@@ -426,18 +507,6 @@ export function ChatView({
           onSend={() => void send()}
         />
       </main>
-      {forwarding && (
-        <ForwardModal
-          snapshot={snapshot}
-          message={forwarding}
-          close={() => setForwarding(null)}
-          fail={fail}
-          done={(target) => {
-            setForwarding(null)
-            notify(`已转发到「${target.title}」`, 'success')
-          }}
-        />
-      )}
       {details && (
         <DetailsPanel
           key={id}

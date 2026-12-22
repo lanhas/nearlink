@@ -3,17 +3,18 @@ import { ArrowLeft, ChevronRight, FolderOpen, Link2, Paperclip, Search, X } from
 import { FILE_TYPES, type FileType } from '../../../shared/fileType'
 import { linkify } from '../../../shared/linkify'
 import {
-  IMAGE_TYPES,
+  canPreviewImage,
   type Conversation,
   type ConversationFile,
   type ConversationHit,
   type ConversationSearch,
   type Snapshot
 } from '../../../shared/types'
+import { ImageThumbnail } from '../components/ImageThumbnail'
 import { FileIcon, fileKind, Loading } from '../components/ui'
 import { useRecords } from '../hooks/records'
 import { bytes, day, time } from '../lib/format'
-import { highlight } from '../lib/highlight'
+import { excerpt } from '../lib/highlight'
 import type { DetailsView } from './Details'
 
 const tabs: [ConversationSearch['tab'], string][] = [
@@ -43,14 +44,6 @@ function dateRange(date: string) {
   return { from, until }
 }
 
-/** Keep the match visible even when it is far into a long message or filename. */
-function excerpt(text: string, query: string, context = 16) {
-  const index = query ? text.toLowerCase().indexOf(query.toLowerCase()) : 0
-  const start = Math.max(0, index - context)
-  const end = start + query.length + 140
-  return highlight((start ? '…' : '') + text.slice(start, end) + (end < text.length ? '…' : ''), query)
-}
-
 export function FileResult({
   file,
   query = '',
@@ -76,17 +69,7 @@ export function FileResult({
       >
         <span className={'file-icon small tone-' + fileKind(file.mime, file.name).tone}>
           <FileIcon mime={file.mime} name={file.name} size={16} />
-          {available && IMAGE_TYPES.has(file.mime) && file.size <= 50 * 1024 * 1024 && (
-            <img
-              src={`nearlink-media://file/${file.id}`}
-              alt=""
-              loading="lazy"
-              draggable={false}
-              onError={(event) => {
-                event.currentTarget.hidden = true
-              }}
-            />
-          )}
+          {available && canPreviewImage(file) && <ImageThumbnail key={file.id} id={file.id} />}
         </span>
         <span className="shared-file-text">
           <strong>{query ? excerpt(file.name, query, 6) : file.name}</strong>

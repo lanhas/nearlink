@@ -11,6 +11,7 @@ const appearanceSchema = z.enum(['system', 'light', 'dark'])
 export const preferencesPatchSchema = z.strictObject({
   appearance: appearanceSchema.optional(),
   notifications: z.boolean().optional(),
+  notificationPreviews: z.boolean().optional(),
   openAtLogin: z.boolean().optional()
 })
 export class PreferenceService {
@@ -28,6 +29,9 @@ export class PreferenceService {
   get notifications(): boolean {
     return this.store.setting('notifications') !== 'false'
   }
+  get notificationPreviews(): boolean {
+    return this.store.setting('notificationPreviews') !== 'false'
+  }
   /** Login items would start the default profile, so isolated and unpackaged runs never register. */
   get canOpenAtLogin(): boolean {
     return app.isPackaged && !process.env.NEARLINK_DATA_DIR
@@ -41,7 +45,12 @@ export class PreferenceService {
     return this.loginItemEnabled
   }
   snapshot(): Preferences {
-    return { appearance: this.appearance, notifications: this.notifications, openAtLogin: this.openAtLogin }
+    return {
+      appearance: this.appearance,
+      notifications: this.notifications,
+      notificationPreviews: this.notificationPreviews,
+      openAtLogin: this.openAtLogin
+    }
   }
   applyAppearance(): void {
     nativeTheme.themeSource = this.appearance
@@ -52,6 +61,8 @@ export class PreferenceService {
       this.applyAppearance()
     }
     if (patch.notifications !== undefined) this.store.setSetting('notifications', String(patch.notifications))
+    if (patch.notificationPreviews !== undefined)
+      this.store.setSetting('notificationPreviews', String(patch.notificationPreviews))
     if (patch.openAtLogin !== undefined) {
       if (!this.canOpenAtLogin) throw new Error('此安装方式不支持开机启动。')
       await this.setOpenAtLogin(patch.openAtLogin)

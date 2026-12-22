@@ -1,8 +1,9 @@
 import { useState } from 'react'
-import { ArrowDownToLine, ArrowUpDown, ArrowUpFromLine, FolderOpen } from 'lucide-react'
+import { ArrowDownToLine, ArrowUpDown, ArrowUpFromLine, FolderOpen, Search } from 'lucide-react'
 import type { Snapshot, Transfer } from '../../../shared/types'
 import { bytes } from '../lib/format'
-import { Empty } from '../components/ui'
+import { transferLists, type TransferDirection } from '../lib/listFilters'
+import { Empty, Segmented } from '../components/ui'
 import { FileCard, type FileAction } from '../components/FileCard'
 
 type Tab = 'all' | 'active' | 'done'
@@ -11,8 +12,6 @@ const tabs: [Tab, string][] = [
   ['active', '待接收与进行中'],
   ['done', '已完成']
 ]
-const isActive = (f: Transfer): boolean =>
-  f.direction === 'receive' && f.state !== 'complete' && f.state !== 'cancelled'
 
 export function TransfersView({
   snapshot,
@@ -26,16 +25,13 @@ export function TransfersView({
   openData: () => void
 }) {
   const [tab, setTab] = useState<Tab>('all')
+  const [query, setQuery] = useState('')
+  const [direction, setDirection] = useState<TransferDirection>('all')
   const stats = snapshot.transferStats
   const names = new Map(snapshot.peers.map((p) => [p.id, p.name]))
-  const counts: Record<Tab, number> = {
-    all: snapshot.transfers.length,
-    active: snapshot.transfers.filter(isActive).length,
-    done: snapshot.transfers.filter((f) => f.state === 'complete').length
-  }
-  const list = snapshot.transfers.filter((f) =>
-    tab === 'all' ? true : tab === 'done' ? f.state === 'complete' : isActive(f)
-  )
+  names.set(snapshot.profile.id, snapshot.profile.name)
+  const lists = transferLists(snapshot.transfers, names, query, direction)
+  const list = lists[tab]
   return (
     <main className="page-main">
       <header className="page-head">
@@ -73,6 +69,33 @@ export function TransfersView({
             <strong>{stats.sent}</strong>
           </div>
         </section>
+        {snapshot.transfers.length >= 300 && (
+          <p className="hint">统计涵盖全部记录。下方可查找最近 300 条记录，以及正在传输和排队的文件。</p>
+        )}
+        {snapshot.transfers.length > 0 && (
+          <div className="list-filters">
+            <label className="search-field">
+              <Search size={16} />
+              <input
+                type="search"
+                aria-label="搜索传输记录"
+                placeholder="搜索文件名或发送人"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+              />
+            </label>
+            <Segmented<TransferDirection>
+              label="传输方向"
+              value={direction}
+              options={[
+                { value: 'all', label: '全部方向' },
+                { value: 'receive', label: '接收' },
+                { value: 'send', label: '发送' }
+              ]}
+              onChange={setDirection}
+            />
+          </div>
+        )}
         <div className="tabs" role="tablist" aria-label="筛选传输">
           {tabs.map(([id, title]) => (
             <button
@@ -83,7 +106,7 @@ export function TransfersView({
               onClick={() => setTab(id)}
             >
               {title}
-              <span>{counts[id]}</span>
+              <span>{lists[id].length}</span>
             </button>
           ))}
         </div>
@@ -107,13 +130,24 @@ export function TransfersView({
         </div>
         {!list.length &&
           (snapshot.transfers.length ? (
-            <p className="list-empty">没有符合条件的传输。</p>
+            <p className="list-empty" role="status">
+              没有符合条件的传输记录。{' '}
+              <button
+                className="text-link small"
+                onClick={() => {
+                  setQuery('')
+                  setDirection('all')
+                  setTab('all')
+                }}
+              >
+                显示全部传输
+              </button>
+            </p>
           ) : (
             <Empty icon={<ArrowUpDown size={30} />} title="暂无传输记录">
               把文件拖进会话，或点击输入框旁的回形针添加文件。
             </Empty>
           ))}
-        {snapshot.transfers.length >= 300 && <p className="list-note">仅显示最近 300 条记录。</p>}
       </div>
     </main>
   )

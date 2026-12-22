@@ -3,7 +3,7 @@ import https, { type Server } from 'node:https'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { TLSSocket } from 'node:tls'
 import { hostname, userInfo } from 'node:os'
-import { createReadStream, createWriteStream } from 'node:fs'
+import { createWriteStream } from 'node:fs'
 import { mkdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -16,6 +16,7 @@ import {
   DEFAULT_PORT,
   IMAGE_TYPES,
   MAX_ACTIVE_RECEIVES,
+  type Attachment,
   type ConversationInfo,
   type FilesState,
   type HistoryPage,
@@ -27,8 +28,9 @@ import {
 } from '../../shared/types'
 import { eventSchema, profileSchema, type WireEvent, type WireMessage } from '../../shared/validation'
 import { certificateId, loadIdentity, type Identity } from './identity'
-import { Discovery, isLanAddress, localAddresses } from './discovery'
-import { describeFile, hashFile, safeName } from './files'
+import { addressWatcher, Discovery, isLanAddress, localAddresses } from './discovery'
+import { CHUNK_SIZE, describeFile, describeForwardFile, hashFile, safeName, SourceChanged } from './files'
+import { AttachmentDownloads } from './downloads'
 import { directId, Store } from './store'
 import { jsonBody, respond } from './http'
 import { FileJobs } from './jobs'
@@ -36,8 +38,7 @@ import type { ShareRequestOptions, Transport } from './remote'
 import { ShareHost } from './shares'
 import { DEFAULT_EXCLUDES, type Trash } from './tree'
 
-export { DEFAULT_PORT }
-export const CHUNK_SIZE = 4 * 1024 * 1024
+export { CHUNK_SIZE, DEFAULT_PORT }
 /** Transfers listed in a snapshot; older attachments are loaded with their history page. */
 const RECENT_TRANSFERS = 300
 export type NodeSnapshot = Omit<Snapshot, 'version' | 'preferences' | 'canOpenAtLogin'>
@@ -48,7 +49,8 @@ const helloSchema = z.object({
 })
 const receiptSchema = z.object({
   state: z.enum(['transferring', 'paused', 'complete', 'failed', 'cancelled']),
-  progress: z.number().int().nonnegative()
+  progress: z.number().int().nonnegative(),
+  sequence: z.number().int().positive().optional()
 })
 interface Waiting {
   promise: Promise<void>
@@ -102,6 +104,7 @@ export class LanNode extends EventEmitter implements Transport {
   private active = new Map<string, { controller: AbortController; promise: Promise<void> }>()
   /** Receives requested while all slots are busy, in request order. */
   private waiting = new Map<string, Waiting>()
+  private readonly downloads = new AttachmentDownloads()
   private speed = new Map<string, number>()
   private autoImages = new Set<string>()
   private stopping = false
@@ -160,6 +163,9 @@ export class LanNode extends EventEmitter implements Transport {
     const messages = this.store.messages(conversationId, before)
     const ids = messages.filter((m) => m.attachments.length).map((m) => m.id)
     return { messages, transfers: this.store.transfersFor(ids).map((f) => this.decorate(f)) }
+  }
+  transferStates(conversationId: string, ids: string[]): Transfer[] {
+    return this.store.transferStates(conversationId, ids).map((file) => this.decorate(file))
   }
   private decorate(file: Transfer): Transfer {
     return {
@@ -241,7 +247,10 @@ export class LanNode extends EventEmitter implements Transport {
       )
       this.discovery.start()
     }
+    const checkAddresses = addressWatcher(() => this.changed())
     this.timer = setInterval(() => {
+      checkAddresses()
+      if (this.store.expireReceipts()) this.changed()
       void this.tick()
     }, 5000)
     this.timer.unref()
@@ -510,61 +519,16 @@ export class LanNode extends EventEmitter implements Transport {
       const data = receiptSchema.parse(await jsonBody(request))
       if (data.progress > file.size || (data.state === 'complete' && data.progress !== file.size))
         throw new Error('无效传输进度。')
-      this.store.receipt(file.id, actor, data.state, data.progress)
+      this.store.receipt(file.id, actor, data.state, data.progress, data.sequence)
       respond(response, 200, { ok: true })
       this.changed()
       return
     }
     const download = /^\/v1\/files\/([a-f0-9-]{36})$/.exec(path)
     if (download && (request.method === 'GET' || request.method === 'HEAD')) {
-      const file = this.authorizedFile(download[1], actor)
-      if (!file) {
-        respond(response, 403, { error: '无权访问此文件。' })
-        return
-      }
-      let info
-      try {
-        info = await stat(file.sourcePath)
-      } catch {
-        respond(response, 410, { error: '发送方原文件已移动或删除。' })
-        return
-      }
-      if (!info.isFile() || info.size !== file.size) {
-        respond(response, 410, { error: '发送方原文件已变化，请重新发送。' })
-        return
-      }
-      const range = /^bytes=(\d+)-(\d*)$/.exec(String(request.headers.range || ''))
-      if (!range) {
-        respond(response, 416, { error: '请使用分段传输。' })
-        return
-      }
-      const start = Number(range[1]),
-        end = range[2] ? Number(range[2]) : Math.min(start + CHUNK_SIZE - 1, file.size - 1)
-      if (
-        !Number.isSafeInteger(start) ||
-        !Number.isSafeInteger(end) ||
-        start < 0 ||
-        end < start ||
-        start >= file.size ||
-        end >= file.size ||
-        end - start + 1 > CHUNK_SIZE
-      ) {
-        respond(response, 416, { error: '无效文件区间。' })
-        return
-      }
-      response.writeHead(206, {
-        'Content-Type': 'application/octet-stream',
-        'Content-Length': end - start + 1,
-        'Content-Range': `bytes ${start}-${end}/${file.size}`,
-        'Accept-Ranges': 'bytes',
-        'Cache-Control': 'no-store'
-      })
-      if (request.method === 'HEAD') {
-        response.end()
-        return
-      }
-      await pipeline(createReadStream(file.sourcePath, { start, end, highWaterMark: 256 * 1024 }), response)
-      return
+      return this.downloads.serve(response, request.method, request.headers.range, () =>
+        this.authorizedFile(download[1], actor)
+      )
     }
     respond(response, 404, { error: '未知请求。' })
   }
@@ -645,18 +609,34 @@ export class LanNode extends EventEmitter implements Transport {
     for (const id of peerIds) void this.flush(id)
     return conversation.id
   }
-  async send(conversationId: string, text: string, paths: string[] = []): Promise<void> {
+  send(conversationId: string, text: string, paths: string[] = []): Promise<void> {
+    return this.sendMessage(
+      conversationId,
+      text,
+      paths.map((path) => ({ path }))
+    )
+  }
+  /** Validate every attachment before storing or queuing any part of the message. */
+  private async sendMessage(
+    conversationId: string,
+    text: string,
+    inputs: { path: string; original?: Attachment }[]
+  ): Promise<void> {
     const conversation = this.store.conversation(conversationId)
     if (!conversation || !conversation.members.includes(this.profile.id)) throw new Error('会话不存在。')
-    if (text.length > 64_000 || paths.length > 32)
+    if (text.length > 64_000 || inputs.length > 32)
       throw new Error('文本最多 64000 字符，每次最多 32 个文件。')
-    if (!text.trim() && !paths.length) return
+    if (!text.trim() && !inputs.length) return
     const files = []
     const sources = new Map<string, string>()
     // Hash sequentially: memory and disk pressure stay bounded for many large files.
-    for (const path of paths) {
+    for (const { path, original } of inputs) {
       const id = randomUUID()
-      files.push(await describeFile(path, id))
+      files.push(
+        original
+          ? await describeForwardFile(path, id, original, this.downloads.verifier)
+          : await describeFile(path, id, this.downloads.verifier)
+      )
       sources.set(id, path)
     }
     if (this.stopping) throw new Error('应用正在退出。')
@@ -676,14 +656,15 @@ export class LanNode extends EventEmitter implements Transport {
   async forward(messageId: string, conversationId: string): Promise<void> {
     const message = this.store.message(messageId)
     if (!message) throw new Error('消息不存在。')
-    const paths: string[] = []
-    for (const file of this.store.transfersFor([messageId])) {
-      const path =
-        file.direction === 'send' ? file.sourcePath : file.state === 'complete' ? file.localPath : ''
-      if (!path) throw new Error(`「${file.name}」还没有接收完成，接收后才能转发。`)
-      paths.push(path)
-    }
-    await this.send(conversationId, message.text, paths)
+    const transfers = new Map(this.store.transfersFor([messageId]).map((file) => [file.id, file]))
+    const inputs = message.attachments.map((original) => {
+      const file = transfers.get(original.id)
+      if (!file) throw new Error(`找不到「${original.name}」的附件记录，无法转发。`)
+      if (file.direction === 'receive' && file.state !== 'complete')
+        throw new Error(`「${original.name}」还没有接收完成，接收后才能转发。`)
+      return { path: file.direction === 'send' ? file.sourcePath : file.localPath, original }
+    })
+    await this.sendMessage(conversationId, message.text, inputs)
   }
   /**
    * Deletes a message from this device only: downloads stop, received copies are removed and
@@ -810,7 +791,7 @@ export class LanNode extends EventEmitter implements Transport {
         peer.host,
         peer.port,
         `/v1/files/${file.id}/receipt`,
-        { state, progress },
+        { state, progress, sequence: this.store.nextReceiptSequence() },
         peer.id
       )
     } catch {
@@ -849,6 +830,10 @@ export class LanNode extends EventEmitter implements Transport {
           signal,
           headers: { Range: `bytes=${start}-${end}` }
         })
+        if (response.statusCode === 409) {
+          response.destroy()
+          throw new SourceChanged()
+        }
         if (
           response.statusCode !== 206 ||
           response.headers['content-range'] !== `bytes ${start}-${end}/${file.size}` ||
@@ -917,7 +902,8 @@ export class LanNode extends EventEmitter implements Transport {
         .then((s) => s.size)
         .catch(() => 0)
       const current = this.store.transfer(file.id)
-      const state = current?.state === 'cancelled' ? 'cancelled' : 'paused'
+      const state =
+        current?.state === 'cancelled' ? 'cancelled' : error instanceof SourceChanged ? 'failed' : 'paused'
       this.store.updateTransfer(file.id, {
         state,
         progress,
@@ -961,6 +947,7 @@ export class LanNode extends EventEmitter implements Transport {
   }
   private async shutdown(): Promise<void> {
     this.stopping = true
+    this.downloads.close()
     clearInterval(this.timer)
     this.discovery?.stop()
     await this.jobs.stop()

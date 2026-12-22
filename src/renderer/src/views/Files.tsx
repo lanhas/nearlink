@@ -9,7 +9,8 @@ import {
   type DragEvent,
   type KeyboardEvent,
   type MouseEvent,
-  type ReactNode
+  type ReactNode,
+  type RefObject
 } from 'react'
 import {
   ArrowDown,
@@ -29,6 +30,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Search,
   Share2,
   Trash2,
   TriangleAlert,
@@ -51,7 +53,7 @@ import type {
   SyncRun
 } from '../../../shared/types'
 import { api, errorMessage } from '../lib/api'
-import { bytes, day, stamp, time, trashName } from '../lib/format'
+import { bytes, day, modifierKey, stamp, time, trashName } from '../lib/format'
 import { Empty, FileIcon, fileKind, Loading, PlatformIcon, Segmented } from '../components/ui'
 import {
   ConfirmModal,
@@ -59,11 +61,16 @@ import {
   PromptModal,
   ReviewModal,
   SharesModal,
-  type PairDraft
+  type PairDraft,
+  type RemoteTargets
 } from '../modals/FileDialogs'
 
 type Tab = 'browse' | 'sync'
 type Side = 'local' | 'remote'
+type PaneDrag = { side: Side; names: string[] }
+type RememberShares = (peerId: string, list: RemoteShare[]) => void
+type Permission = RemoteShare['access'] | 'missing' | 'checking' | undefined
+type Transfer = (source: Side, names: string[], folder?: string) => void
 type Dialog =
   | { kind: 'shares' }
   | { kind: 'pair'; pair?: SyncPair; initial?: PairDraft }
@@ -107,6 +114,7 @@ interface Saved {
   tab: Tab
   local: LocalLocation
   remote: { peer: string; share: string; path: string }
+  remoteByPeer: RemoteTargets
 }
 const STORAGE = 'nearlink-files'
 function loadSaved(): Partial<Saved> {
@@ -120,11 +128,15 @@ function loadSaved(): Partial<Saved> {
 export function FilesView({
   snapshot,
   files,
+  onDialogChange,
+  allowAutoReview = true,
   notify,
   fail
 }: {
   snapshot: Snapshot
   files: FilesState
+  onDialogChange?: (open: boolean) => void
+  allowAutoReview?: boolean
   notify: (message: string, tone?: 'info' | 'success' | 'error') => void
   fail: (error: unknown) => void
 }) {
@@ -135,23 +147,48 @@ export function FilesView({
       ? saved.local
       : { side: 'local', root: 'home', path: '' }
   )
-  const [remote, setRemote] = useState(saved.remote ?? { peer: '', share: '', path: '' })
-  const [shares, setShares] = useState<RemoteShare[] | null>(null)
+  const [remotePeer, setRemotePeer] = useState(saved.remote?.peer ?? '')
+  // Older versions stored only the active folder. Keep its ID even when access has been revoked.
+  const [remoteByPeer, setRemoteByPeer] = useState<RemoteTargets>(() => {
+    const targets = { ...saved.remoteByPeer }
+    const previous = saved.remote
+    if (previous?.peer && previous.share)
+      targets[previous.peer] = { share: previous.share, path: previous.path }
+    return targets
+  })
+  const remote = useMemo(() => {
+    const target = remoteByPeer[remotePeer]
+    return { peer: remotePeer, share: target?.share ?? '', path: target?.path ?? '' }
+  }, [remotePeer, remoteByPeer])
+  // Reuse lists fetched for browsing and editing. Mounting sync cards must not contact every device.
+  const [byPeer, setByPeer] = useState(new Map<string, RemoteShare[]>())
+  const rememberShares = useCallback<RememberShares>((id, list) => {
+    setByPeer((known) => new Map(known).set(id, list))
+  }, [])
   const [sharesError, setSharesError] = useState('')
   const [sharesRevision, setSharesRevision] = useState(0)
-  const [picked, setPicked] = useState<Record<Side, string[]>>({ local: [], remote: [] })
+  const [checkingShares, setCheckingShares] = useState(false)
+  // null means the pane has no successfully loaded folder for the current location.
+  const [picked, setPicked] = useState<Record<Side, string[] | null>>({ local: null, remote: null })
+  const dragging = useRef<PaneDrag | null>(null)
   const [dialog, setDialog] = useState<Dialog | null>(null)
   const [queueOpen, setQueueOpen] = useState(false)
   const [revision, setRevision] = useState(0)
   const close = useCallback(() => setDialog(null), [])
+  const dialogOpen = Boolean(dialog)
+  useLayoutEffect(() => {
+    if (!dialogOpen) return
+    onDialogChange?.(true)
+    return () => onDialogChange?.(false)
+  }, [dialogOpen, onDialogChange])
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE, JSON.stringify({ tab, local, remote }))
+      localStorage.setItem(STORAGE, JSON.stringify({ tab, local, remote, remoteByPeer }))
     } catch {
       /* Only a convenience. */
     }
-  }, [tab, local, remote])
+  }, [tab, local, remote, remoteByPeer])
   // A location removed from the list falls back to the home folder. Only a new list is checked: a folder
   // that was just added is selected before the refreshed list arrives.
   useEffect(() => {
@@ -170,32 +207,53 @@ export function FilesView({
   const peer = snapshot.peers.find((p) => p.id === remote.peer)
   const online = peer?.online ?? false
   const device = peer?.deviceName ?? '对方设备'
+  const shares = online && !sharesError ? byPeer.get(remote.peer) : undefined
   useEffect(() => {
-    if (peer || !peers.length) return
-    setRemote({ peer: (peers.find((p) => p.online) ?? peers[0]).id, share: '', path: '' })
-  }, [peer, peers])
+    const connected = new Set(peers.filter((p) => p.online).map((p) => p.id))
+    setByPeer((known) =>
+      [...known.keys()].every((id) => connected.has(id))
+        ? known
+        : new Map([...known].filter(([id]) => connected.has(id)))
+    )
+  }, [peers])
   useEffect(() => {
-    setShares(null)
+    if (remote.peer || !peers.length) return
+    setRemotePeer((peers.find((p) => p.online) ?? peers[0]).id)
+  }, [remote.peer, peers])
+  const refreshShares = () => {
+    setCheckingShares(true)
+    setSharesRevision((n) => n + 1)
+  }
+  useEffect(() => {
     setSharesError('')
-    if (!remote.peer || !online) return
+    if (!remote.peer || !online) {
+      setCheckingShares(false)
+      return
+    }
+    setCheckingShares(true)
     let alive = true
     const peerId = remote.peer
     api.files
       .shares(peerId)
       .then((list) => {
         if (!alive) return
-        setShares(list)
-        setRemote((r) =>
-          r.peer !== peerId || list.some((s) => s.id === r.share)
-            ? r
-            : { ...r, share: list[0]?.id ?? '', path: '' }
-        )
+        rememberShares(peerId, list)
+        // Only an unconfigured device gets a default. Keep an unavailable share and its path
+        // so a reconnect cannot redirect an upload or sync to another folder.
+        if (list.length)
+          setRemoteByPeer((targets) =>
+            targets[peerId]?.share ? targets : { ...targets, [peerId]: { share: list[0].id, path: '' } }
+          )
       })
-      .catch((error) => alive && setSharesError(errorMessage(error)))
+      .catch((error) => {
+        if (!alive) return
+        setSharesError(errorMessage(error))
+      })
+      .finally(() => alive && setCheckingShares(false))
     return () => {
       alive = false
     }
-  }, [remote.peer, online, sharesRevision])
+  }, [remote.peer, online, sharesRevision, rememberShares])
 
   const share = shares?.find((s) => s.id === remote.share)
   const remoteLocation: RemoteLocation | null =
@@ -216,74 +274,90 @@ export function FilesView({
   // A sync waiting for confirmation opens its review once.
   const reviewed = useRef(new Set<string>())
   useEffect(() => {
-    if (dialog) return
+    if (dialog || !allowAutoReview) return
     const job = files.jobs.find((j) => j.state === 'review' && !reviewed.current.has(j.id))
     if (!job) return
     reviewed.current.add(job.id)
     setDialog({ kind: 'review', id: job.id })
-  }, [files.jobs, dialog])
+  }, [files.jobs, dialog, allowAutoReview])
   const reviewing =
     dialog?.kind === 'review' ? files.jobs.find((j) => j.id === dialog.id && j.state === 'review') : undefined
   useEffect(() => {
     if (dialog?.kind === 'review' && !reviewing) setDialog(null)
   }, [dialog, reviewing])
 
-  const transfer = useCallback(
-    (from: FileLocation, names: string[], to: FileLocation) => {
-      if (!names.length) return
-      void api.files
-        .transfer(from, names, to)
-        .then(() => setQueueOpen(true))
-        .catch(fail)
-    },
-    [fail]
-  )
-  const sync = useCallback(
-    (pair: SyncPair, direction: SyncDirection) =>
-      void api.files
-        .sync(pair.id, direction)
-        .then(() => setQueueOpen(true))
-        .catch(fail),
-    [fail]
-  )
-  const pickLocal = useCallback((names: string[]) => setPicked((p) => ({ ...p, local: names })), [])
-  const pickRemote = useCallback((names: string[]) => setPicked((p) => ({ ...p, remote: names })), [])
+  // Bind both panes' selections to the same pair of folders, including the remote permission.
+  const route = JSON.stringify([root ? local : null, remote, share?.access])
+  const ready = Boolean(root && remoteLocation && !checkingShares && picked.local && picked.remote)
+  const transfer: Transfer = (source, names, folder) => {
+    if (!ready || !remoteLocation || !names.length || (source === 'local' && !writable)) return
+    const from = source === 'local' ? local : remoteLocation
+    const to = source === 'local' ? remoteLocation : local
+    void api.files
+      .transfer(from, names, folder ? { ...to, path: join(to.path, folder) } : to)
+      .then(() => setQueueOpen(true))
+      .catch(fail)
+  }
+  const sync = useCallback(async (pair: SyncPair, direction: SyncDirection) => {
+    await api.files.sync(pair.id, direction, pair.revision)
+    setQueueOpen(true)
+  }, [])
+  const pickLocal = useCallback((names: string[] | null) => setPicked((p) => ({ ...p, local: names })), [])
+  const pickRemote = useCallback((names: string[] | null) => setPicked((p) => ({ ...p, remote: names })), [])
   const navigateLocal = useCallback((path: string) => setLocal((l) => ({ ...l, path })), [])
-  const navigateRemote = useCallback((path: string) => setRemote((r) => ({ ...r, path })), [])
+  const navigateRemote = (path: string) =>
+    setRemoteByPeer((targets) => ({ ...targets, [remote.peer]: { share: remote.share, path } }))
 
-  const canUpload = Boolean(picked.local.length && remoteLocation && writable)
-  const canDownload = Boolean(picked.remote.length && remoteLocation)
+  const canUpload = Boolean(ready && writable && picked.local?.length)
+  const canDownload = Boolean(ready && picked.remote?.length)
   const target = remoteLocation
     ? [share!.name, ...(remote.path ? remote.path.split('/') : [])].join(' / ')
     : ''
   const here = root ? [root.name, ...(local.path ? local.path.split('/') : [])].join(' / ') : ''
-  const remoteEmpty: ReactNode = !peers.length ? (
-    <Empty icon={<Monitor size={26} />} title="还没有其他设备">
-      在同一局域网的另一台设备上打开 Nearlink，它会出现在这里。
-    </Empty>
-  ) : !online ? (
-    <Empty icon={<WifiOff size={26} />} title={`${device} 不在线`}>
-      设备上线后，这里会显示它共享给你的文件夹。
-    </Empty>
-  ) : sharesError ? (
-    <Empty icon={<TriangleAlert size={26} />} title="无法读取共享文件夹">
-      <p>{sharesError}</p>
-      <button className="secondary-button small" onClick={() => setSharesRevision((n) => n + 1)}>
-        <RefreshCw size={14} />
-        重试
-      </button>
-    </Empty>
-  ) : !shares ? (
-    <Loading size={20} />
-  ) : !shares.length ? (
-    <Empty icon={<FolderLock size={26} />} title={`${device} 还没有共享文件夹给你`}>
-      <p>在 {device} 上打开 Nearlink，进入「文件 › 共享设置」，添加文件夹并允许这台设备访问。</p>
-      <button className="secondary-button small" onClick={() => setSharesRevision((n) => n + 1)}>
-        <RefreshCw size={14} />
-        刷新
-      </button>
-    </Empty>
-  ) : null
+  const remoteEmpty: ReactNode =
+    remote.peer && !peer ? (
+      <Empty icon={<WifiOff size={26} />} title="原设备不可用">
+        请等待原设备重新上线，或在上方重新选择设备。
+      </Empty>
+    ) : !peers.length ? (
+      <Empty icon={<Monitor size={26} />} title="还没有其他设备">
+        在同一局域网的另一台设备上打开 Nearlink，它会出现在这里。
+      </Empty>
+    ) : !online ? (
+      <Empty icon={<WifiOff size={26} />} title={`${device} 不在线`}>
+        设备上线后，这里会显示它共享给你的文件夹。
+      </Empty>
+    ) : sharesError ? (
+      <Empty icon={<TriangleAlert size={26} />} title="无法读取共享文件夹">
+        <p>{sharesError}</p>
+        <button className="secondary-button small" onClick={refreshShares}>
+          <RefreshCw size={14} />
+          重试
+        </button>
+      </Empty>
+    ) : !shares ? (
+      <Loading size={20} />
+    ) : remote.share && !share ? (
+      <Empty icon={<FolderLock size={26} />} title="原共享文件夹不可用">
+        <p>
+          {shares.length
+            ? '请在上方重新选择共享文件夹，或恢复原共享后刷新。'
+            : '请在对方设备恢复共享后刷新，或重新选择设备。'}
+        </p>
+        <button className="secondary-button small" onClick={refreshShares} disabled={checkingShares}>
+          <RefreshCw size={14} />
+          刷新
+        </button>
+      </Empty>
+    ) : !shares.length ? (
+      <Empty icon={<FolderLock size={26} />} title={`${device} 还没有共享文件夹给你`}>
+        <p>在 {device} 上打开 Nearlink，进入「文件 › 共享设置」，添加文件夹并允许这台设备访问。</p>
+        <button className="secondary-button small" onClick={refreshShares}>
+          <RefreshCw size={14} />
+          刷新
+        </button>
+      </Empty>
+    ) : null
 
   return (
     <main className="files-main">
@@ -315,7 +389,10 @@ export function FilesView({
             rootName={root?.name ?? ''}
             writable
             revision={revision}
-            target={remoteLocation && writable ? `${device} / ${target}` : ''}
+            route={route}
+            dragging={dragging}
+            transfer={transfer}
+            target={ready && writable ? `${device} / ${target}` : ''}
             trash={trashName(api.platform)}
             header={
               <>
@@ -359,11 +436,9 @@ export function FilesView({
             navigate={navigateLocal}
             select={pickLocal}
             activate={(name) => {
-              if (remoteLocation && writable) transfer(local, [name], remoteLocation)
+              if (remoteLocation && writable) transfer('local', [name])
               else void api.files.open(local, name).catch(fail)
             }}
-            send={(names) => remoteLocation && transfer(local, names, remoteLocation)}
-            receive={(from, names, path) => transfer(from, names, { ...local, path })}
             ask={setDialog}
             fail={fail}
           />
@@ -378,7 +453,7 @@ export function FilesView({
                     ? '这个共享文件夹是只读的'
                     : '把左侧选中的项目上传到右侧文件夹'
               }
-              onClick={() => remoteLocation && transfer(local, picked.local, remoteLocation)}
+              onClick={() => picked.local && transfer('local', picked.local)}
             >
               <ArrowRight size={18} />
               上传
@@ -387,7 +462,7 @@ export function FilesView({
               className="bridge-button"
               disabled={!canDownload}
               title="把右侧选中的项目下载到左侧文件夹"
-              onClick={() => remoteLocation && transfer(remoteLocation, picked.remote, local)}
+              onClick={() => picked.remote && transfer('remote', picked.remote)}
             >
               <ArrowLeft size={18} />
               下载
@@ -395,8 +470,8 @@ export function FilesView({
             <span className="bridge-gap" />
             <button
               className="bridge-button"
-              disabled={!remoteLocation || !root}
-              title="让左右两个文件夹保持同步"
+              disabled={!ready}
+              title="同步两个文件夹，名称筛选不会限制同步范围"
               onClick={() =>
                 setDialog({
                   kind: 'pair',
@@ -420,7 +495,12 @@ export function FilesView({
             rootName={share?.name ?? ''}
             writable={writable}
             revision={revision}
-            target={here ? `本机 / ${here}` : ''}
+            route={route}
+            dragging={dragging}
+            transfer={transfer}
+            checkingShares={checkingShares}
+            refreshShares={refreshShares}
+            target={ready && here ? `本机 / ${here}` : ''}
             trash={`「${device}」的${trashName(peer?.platform ?? 'linux')}`}
             placeholder={remoteEmpty}
             header={
@@ -432,11 +512,21 @@ export function FilesView({
                 <select
                   className="select"
                   aria-label="设备"
-                  value={remote.peer}
+                  value={peer ? remote.peer : ''}
                   disabled={!peers.length}
-                  onChange={(e) => setRemote({ peer: e.target.value, share: '', path: '' })}
+                  onChange={(e) => {
+                    const next = e.target.value
+                    if (!next || next === remote.peer) return
+                    setSharesError('')
+                    setCheckingShares(true)
+                    setRemotePeer(next)
+                  }}
                 >
-                  {!peers.length && <option value="">没有设备</option>}
+                  {!peer && (
+                    <option value="" disabled>
+                      {remote.peer ? '请重新选择设备' : '没有设备'}
+                    </option>
+                  )}
                   {peers.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.deviceName}
@@ -448,9 +538,19 @@ export function FilesView({
                   <select
                     className="select"
                     aria-label="共享文件夹"
-                    value={remote.share}
-                    onChange={(e) => setRemote((r) => ({ ...r, share: e.target.value, path: '' }))}
+                    value={share ? remote.share : ''}
+                    disabled={checkingShares}
+                    onChange={(e) => {
+                      const next = e.target.value
+                      if (!next || next === remote.share) return
+                      setRemoteByPeer((targets) => ({ ...targets, [remote.peer]: { share: next, path: '' } }))
+                    }}
                   >
+                    {!share && (
+                      <option value="" disabled>
+                        请重新选择共享文件夹
+                      </option>
+                    )}
                     {shares.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.name}
@@ -463,11 +563,7 @@ export function FilesView({
             }
             navigate={navigateRemote}
             select={pickRemote}
-            activate={(name) => remoteLocation && transfer(remoteLocation, [name], local)}
-            send={(names) => remoteLocation && transfer(remoteLocation, names, local)}
-            receive={(from, names, path) =>
-              remoteLocation && transfer(from, names, { ...remoteLocation, path })
-            }
+            activate={(name) => transfer('remote', [name])}
             ask={setDialog}
             fail={fail}
           />
@@ -476,9 +572,22 @@ export function FilesView({
         <SyncList
           files={files}
           snapshot={snapshot}
+          permission={(pair) => {
+            if (checkingShares && pair.peerId === remote.peer) return 'checking'
+            const list = byPeer.get(pair.peerId)
+            return list ? (list.find((s) => s.id === pair.share)?.access ?? 'missing') : undefined
+          }}
+          rememberShares={rememberShares}
           sync={sync}
           edit={(pair) => setDialog({ kind: 'pair', pair })}
-          create={() => setDialog({ kind: 'pair' })}
+          create={() =>
+            setDialog({
+              kind: 'pair',
+              initial: remote.peer
+                ? { peerId: remote.peer, share: remote.share, remotePath: remote.path }
+                : undefined
+            })
+          }
           review={(id) => setDialog({ kind: 'review', id })}
           remove={(pair) =>
             setDialog({
@@ -508,6 +617,8 @@ export function FilesView({
           files={files}
           pair={dialog.pair}
           initial={dialog.initial}
+          remoteByPeer={remoteByPeer}
+          onShares={rememberShares}
           close={close}
           fail={fail}
           saved={() => {
@@ -563,8 +674,11 @@ function Pane({
   navigate,
   select,
   activate,
-  send,
-  receive,
+  route,
+  dragging,
+  transfer,
+  checkingShares = false,
+  refreshShares,
   ask,
   fail
 }: {
@@ -579,11 +693,14 @@ function Pane({
   header: ReactNode
   placeholder?: ReactNode
   navigate: (path: string) => void
-  select: (names: string[]) => void
+  select: (names: string[] | null) => void
   /** Double-click or Enter on a file. */
   activate: (name: string) => void
-  send: (names: string[]) => void
-  receive: (from: FileLocation, names: string[], path: string) => void
+  route: string
+  dragging: RefObject<PaneDrag | null>
+  transfer: Transfer
+  checkingShares?: boolean
+  refreshShares?: () => void
   ask: (dialog: Dialog) => void
   fail: (error: unknown) => void
 }) {
@@ -595,6 +712,9 @@ function Pane({
   const [reload, setReload] = useState(0)
   const [selected, setSelected] = useState<string[]>([])
   const [anchor, setAnchor] = useState('')
+  const [filter, setFilter] = useState('')
+  const filterInput = useRef<HTMLInputElement>(null)
+  const grid = useRef<HTMLDivElement>(null)
   const [sort, setSort] = useState<{ key: 'name' | 'size' | 'mtime'; desc: boolean }>({
     key: 'name',
     desc: false
@@ -607,9 +727,12 @@ function Pane({
   const path = location?.path ?? ''
   const listing = location !== null
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setSelected([])
     setAnchor('')
+  }, [route])
+  useLayoutEffect(() => {
+    setFilter('')
     scroller.current?.scrollTo({ top: 0 })
   }, [key])
   useEffect(() => {
@@ -618,8 +741,9 @@ function Pane({
       setError('')
       return
     }
-    let alive = true
     setLoading(true)
+    if (checkingShares) return
+    let alive = true
     api.files
       .list(location)
       .then((list) => {
@@ -627,21 +751,28 @@ function Pane({
         setEntries(list)
         setListed(key)
         setError('')
-        setSelected((names) => names.filter((name) => list.some((e) => e.name === name)))
+        setSelected((names) => {
+          if (!names.length) return names
+          const available = new Set(list.map((entry) => entry.name))
+          return names.filter((name) => available.has(name))
+        })
       })
       .catch((reason) => {
         if (!alive) return
         setEntries(null)
         setListed(key)
         setError(errorMessage(reason))
+        setSelected([])
+        setAnchor('')
       })
       .finally(() => alive && setLoading(false))
     return () => {
       alive = false
     }
     // `key` stands for `location`, which is a new object on every render.
-  }, [key, revision, reload])
-  useEffect(() => select(selected), [selected, select])
+  }, [key, revision, reload, checkingShares])
+  const ready = Boolean(location && entries && listed === key && !loading && !checkingShares)
+  useLayoutEffect(() => select(ready ? selected : null), [ready, selected, select])
   useLayoutEffect(() => {
     crumbs.current?.scrollTo({ left: crumbs.current.scrollWidth })
   }, [key])
@@ -655,7 +786,7 @@ function Pane({
     return () => observer.disconnect()
   }, [listing])
 
-  const rows = useMemo(() => {
+  const sorted = useMemo(() => {
     // Until the new folder is listed, never show (and act on) the previous one.
     if (!entries || listed !== key) return []
     const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
@@ -666,10 +797,40 @@ function Pane({
       return sign * (order || collator.compare(a.name, b.name))
     })
   }, [entries, listed, key, sort])
+  const query = filter.trim().toLowerCase()
+  const rows = useMemo(
+    () => (query ? sorted.filter((entry) => entry.name.toLowerCase().includes(query)) : sorted),
+    [sorted, query]
+  )
+  const changeFilter = (value: string) => {
+    setFilter(value)
+    // Hidden items must never be uploaded, downloaded or deleted with the visible selection.
+    const term = value.trim().toLowerCase()
+    if (term) {
+      const matches = (name: string) => name.toLowerCase().includes(term)
+      setSelected((names) => (names.length ? names.filter(matches) : names))
+      setAnchor((name) => (matches(name) ? name : ''))
+    }
+    scroller.current?.scrollTo({ top: 0 })
+  }
   const chosen = useMemo(() => new Set(selected), [selected])
 
-  const refresh = () => setReload((n) => n + 1)
-  const open = (entry: FileEntry) => (entry.dir ? navigate(join(path, entry.name)) : activate(entry.name))
+  // Native menus and drags can outlive either folder, a permissions check or the visible list.
+  const commands = useRef(0)
+  useLayoutEffect(() => {
+    setDrop(null)
+    return () => {
+      commands.current++
+      dragging.current = null
+    }
+  }, [route, ready, target, rows, dragging])
+  const reloadFolder = () => setReload((n) => n + 1)
+  const refresh = refreshShares ?? reloadFolder
+  const open = (entry: FileEntry) => {
+    if (!ready) return
+    if (entry.dir) navigate(join(path, entry.name))
+    else activate(entry.name)
+  }
   const reveal = (index: number) => {
     const element = scroller.current
     if (!element || index < 0) return
@@ -687,7 +848,8 @@ function Pane({
       action: '创建',
       submit: async (name) => {
         await api.files.mkdir(location, name)
-        refresh()
+        setFilter('')
+        reloadFolder()
         setSelected([name])
         setAnchor(name)
       }
@@ -702,7 +864,8 @@ function Pane({
       action: '重命名',
       submit: async (value) => {
         if (value !== name) await api.files.rename(location, name, value)
-        refresh()
+        setFilter('')
+        reloadFolder()
         setSelected([value])
         setAnchor(value)
       }
@@ -716,7 +879,7 @@ function Pane({
       action: '删除',
       confirm: async () => {
         await api.files.remove(location, names)
-        refresh()
+        reloadFolder()
       }
     })
 
@@ -737,7 +900,8 @@ function Pane({
   const menu = async (event: MouseEvent, entry?: FileEntry) => {
     event.preventDefault()
     event.stopPropagation()
-    if (!location) return
+    if (!location || !ready) return
+    const opened = commands.current
     let names = selected
     if (!entry) names = []
     else if (!chosen.has(entry.name)) names = [entry.name]
@@ -768,18 +932,20 @@ function Pane({
       )
     items.push({ id: 'mkdir', label: '新建文件夹', enabled: writable }, { id: 'refresh', label: '刷新' })
     const choice = await api.menu(items)
+    if (commands.current !== opened) return
     if (choice === 'open' && single) open(single)
     else if (choice === 'launch' && single)
       void api.files.open(location as LocalLocation, single.name).catch(fail)
     else if (choice === 'reveal' && single)
       void api.files.reveal(location as LocalLocation, single.name).catch(fail)
-    else if (choice === 'send') send(names)
-    else if (choice === 'rename' && single) rename(single.name)
-    else if (choice === 'delete') remove(names)
-    else if (choice === 'mkdir') mkdir()
+    else if (choice === 'send' && target) transfer(side, names)
+    else if (choice === 'rename' && writable && single) rename(single.name)
+    else if (choice === 'delete' && writable && names.length) remove(names)
+    else if (choice === 'mkdir' && writable) mkdir()
     else if (choice === 'refresh') refresh()
   }
   const keyDown = (event: KeyboardEvent) => {
+    if ((event.target as HTMLElement).closest('button')) return
     const mod = event.metaKey || event.ctrlKey
     const key = event.key.toLowerCase()
     if (mod && key === 'a') {
@@ -801,20 +967,22 @@ function Pane({
       event.preventDefault()
       const single = selected.length === 1 ? rows.find((r) => r.name === selected[0]) : undefined
       if (single) open(single)
-      else if (selected.length && target) send(selected)
+      else if (ready && selected.length > 1 && target) transfer(side, selected)
     } else if (event.key === 'Backspace' && !mod) {
       event.preventDefault()
       if (path) navigate(parentOf(path))
     } else if ((event.key === 'Delete' || (event.key === 'Backspace' && event.metaKey)) && selected.length) {
       event.preventDefault()
-      if (writable) remove(selected)
-    } else if (event.key === 'F2' && selected.length === 1 && writable) {
+      if (ready && writable) remove(selected)
+    } else if (event.key === 'F2' && ready && selected.length === 1 && writable) {
       event.preventDefault()
       rename(selected[0])
     }
   }
   const accepts = (event: DragEvent): boolean =>
-    Boolean(location && writable && event.dataTransfer.types.includes(DRAG[other]))
+    Boolean(
+      ready && writable && dragging.current?.side === other && event.dataTransfer.types.includes(DRAG[other])
+    )
   const dragOver = (event: DragEvent, folder = '') => {
     if (!accepts(event)) return
     event.preventDefault()
@@ -827,18 +995,15 @@ function Pane({
     event.preventDefault()
     event.stopPropagation()
     setDrop(null)
-    try {
-      const data = JSON.parse(event.dataTransfer.getData(DRAG[other])) as {
-        location: FileLocation
-        names: string[]
-      }
-      receive(data.location, data.names, folder ? join(path, folder) : path)
-    } catch {
-      /* Not ours. */
-    }
+    const drag = dragging.current
+    dragging.current = null
+    if (drag) transfer(drag.side, drag.names, folder)
   }
 
-  const size = rows.reduce((sum, r) => (chosen.has(r.name) && !r.dir ? sum + r.size : sum), 0)
+  const size = useMemo(
+    () => (chosen.size ? rows.reduce((sum, r) => (chosen.has(r.name) && !r.dir ? sum + r.size : sum), 0) : 0),
+    [chosen, rows]
+  )
   const first = Math.max(0, Math.floor(view.top / ROW) - 8)
   const last = Math.min(rows.length, Math.ceil((view.top + view.height) / ROW) + 8)
   const parts = path ? path.split('/') : []
@@ -848,7 +1013,23 @@ function Pane({
     setSort((s) => ({ key: column, desc: s.key === column ? !s.desc : column !== 'name' }))
 
   return (
-    <section className={'pane ' + side} aria-label={side === 'local' ? '本机文件' : '对方文件'}>
+    <section
+      className={'pane ' + side}
+      aria-label={side === 'local' ? '本机文件' : '对方文件'}
+      onKeyDown={(event) => {
+        if (
+          (event.metaKey || event.ctrlKey) &&
+          !event.shiftKey &&
+          !event.altKey &&
+          event.key.toLowerCase() === 'f' &&
+          filterInput.current
+        ) {
+          event.preventDefault()
+          filterInput.current.focus()
+          filterInput.current.select()
+        }
+      }}
+    >
       <div className="pane-head">{header}</div>
       {location ? (
         <>
@@ -871,11 +1052,40 @@ function Pane({
                 </Fragment>
               ))}
             </nav>
+            <label
+              className="search-field pane-filter"
+              title={`筛选当前文件夹 (${modifierKey(api.platform)}+F)`}
+            >
+              <Search size={13} />
+              <input
+                ref={filterInput}
+                type="search"
+                aria-label="筛选当前文件夹"
+                placeholder="筛选名称"
+                spellCheck={false}
+                value={filter}
+                onChange={(event) => changeFilter(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing) return
+                  if (event.key === 'Escape') {
+                    event.preventDefault()
+                    if (filter) changeFilter('')
+                    else grid.current?.focus()
+                  } else if ((event.key === 'ArrowDown' || event.key === 'Enter') && rows.length) {
+                    event.preventDefault()
+                    setSelected([rows[0].name])
+                    setAnchor(rows[0].name)
+                    grid.current?.focus()
+                    reveal(0)
+                  }
+                }}
+              />
+            </label>
             <button
               className="icon-button small"
               title="新建文件夹"
               aria-label="新建文件夹"
-              disabled={!writable}
+              disabled={!ready || !writable}
               onClick={mkdir}
             >
               <FolderPlus size={15} />
@@ -885,8 +1095,10 @@ function Pane({
             </button>
           </div>
           <div
+            ref={grid}
             className="file-table"
             role="grid"
+            aria-busy={loading}
             aria-multiselectable="true"
             tabIndex={0}
             onKeyDown={keyDown}
@@ -934,15 +1146,23 @@ function Pane({
                         className={
                           'file-row' + (picked ? ' selected' : '') + (drop === entry.name ? ' drop' : '')
                         }
-                        draggable
+                        draggable={ready && Boolean(target)}
                         onDragStart={(e) => {
+                          if (!ready || !target) {
+                            e.preventDefault()
+                            return
+                          }
                           const names = picked ? [...chosen] : [entry.name]
                           if (!picked) {
                             setSelected([entry.name])
                             setAnchor(entry.name)
                           }
-                          e.dataTransfer.setData(DRAG[side], JSON.stringify({ location, names }))
+                          dragging.current = { side, names }
+                          e.dataTransfer.setData(DRAG[side], side)
                           e.dataTransfer.effectAllowed = 'copy'
+                        }}
+                        onDragEnd={() => {
+                          dragging.current = null
                         }}
                         onDragOver={entry.dir ? (e) => dragOver(e, entry.name) : undefined}
                         onDrop={entry.dir ? (e) => dropped(e, entry.name) : undefined}
@@ -967,8 +1187,13 @@ function Pane({
                   })}
                 </div>
               </div>
-              {error ? (
+              {listed !== key || (loading && !entries) ? (
                 <div className="pane-message">
+                  <Loading />
+                  正在读取文件夹…
+                </div>
+              ) : error ? (
+                <div className="pane-message error">
                   <TriangleAlert size={18} />
                   <p>{error}</p>
                   <button className="secondary-button small" onClick={refresh}>
@@ -976,17 +1201,30 @@ function Pane({
                   </button>
                 </div>
               ) : (
-                listed === key &&
                 entries &&
-                !rows.length && <p className="pane-message muted">文件夹是空的</p>
+                !rows.length && (
+                  <div className="pane-message">
+                    {query ? (
+                      <>
+                        没有匹配的文件或文件夹
+                        <button className="text-link" onClick={() => changeFilter('')}>
+                          清除筛选
+                        </button>
+                      </>
+                    ) : (
+                      '文件夹是空的'
+                    )}
+                  </div>
+                )
               )}
             </div>
           </div>
           <footer className="pane-foot">
-            <span>
+            <span role="status">
+              {query && `匹配 ${rows.length} / ${sorted.length} 项`}
               {selected.length
-                ? `已选 ${selected.length} 项${size ? ` · ${bytes(size)}` : ''}`
-                : `${rows.length} 项`}
+                ? `${query ? ' · ' : ''}已选 ${selected.length} 项${size ? ` · ${bytes(size)}` : ''}`
+                : !query && `${rows.length} 项`}
             </span>
             {!writable && <span>只读</span>}
           </footer>
@@ -1013,6 +1251,8 @@ function runText(run: SyncRun | undefined): string {
 function SyncList({
   files,
   snapshot,
+  permission,
+  rememberShares,
   sync,
   edit,
   create,
@@ -1022,7 +1262,9 @@ function SyncList({
 }: {
   files: FilesState
   snapshot: Snapshot
-  sync: (pair: SyncPair, direction: SyncDirection) => void
+  permission: (pair: SyncPair) => Permission
+  rememberShares: RememberShares
+  sync: (pair: SyncPair, direction: SyncDirection) => Promise<void>
   edit: (pair: SyncPair) => void
   create: () => void
   review: (id: string) => void
@@ -1045,6 +1287,8 @@ function SyncList({
           <PairCard
             key={pair.id}
             pair={pair}
+            permission={permission(pair)}
+            rememberShares={rememberShares}
             peer={snapshot.peers.find((p) => p.id === pair.peerId)}
             job={files.jobs.find((j) => j.pairId === pair.id && activeJob(j))}
             sync={sync}
@@ -1074,6 +1318,8 @@ function SyncList({
 function PairCard({
   pair,
   peer,
+  permission,
+  rememberShares,
   job,
   sync,
   edit,
@@ -1083,8 +1329,10 @@ function PairCard({
 }: {
   pair: SyncPair
   peer?: Peer
+  permission: Permission
+  rememberShares: RememberShares
   job?: FileJob
-  sync: (pair: SyncPair, direction: SyncDirection) => void
+  sync: (pair: SyncPair, direction: SyncDirection) => Promise<void>
   edit: (pair: SyncPair) => void
   review: (id: string) => void
   remove: (pair: SyncPair) => void
@@ -1097,6 +1345,56 @@ function PairCard({
   const offline = !peer?.online
   const push = direction === 'push'
   const run = pair.lastRun
+  const [busy, setBusy] = useState(false)
+  const readOnly = permission === 'read'
+  const missing = permission === 'missing'
+  const blocked = offline || busy || missing || permission === 'checking'
+  const epoch = useRef(0)
+  const rules = JSON.stringify(pair.excludes)
+  useLayoutEffect(
+    () => () => {
+      epoch.current++
+    },
+    [
+      pair.id,
+      pair.revision,
+      pair.name,
+      rules,
+      pair.peerId,
+      pair.share,
+      pair.shareName,
+      pair.remotePath,
+      pair.localPath,
+      pair.direction,
+      offline,
+      job?.id
+    ]
+  )
+
+  const apply = async (mode: 'save' | 'start' | 'refresh', value = direction) => {
+    if (offline || busy || job || permission === 'checking') return
+    if (mode !== 'refresh' && (missing || (value === 'push' && readOnly))) return
+    if (mode === 'save' && value === direction) return
+    const request = epoch.current
+    setBusy(true)
+    try {
+      // Cached grants are only for display. Check the exact share even for a direction-only save.
+      const list = await api.files.shares(pair.peerId)
+      if (request !== epoch.current) return
+      rememberShares(pair.peerId, list)
+      const share = list.find((item) => item.id === pair.share)
+      if (mode === 'refresh' || !share || (value === 'push' && share.access !== 'write')) return
+      if (mode === 'start') await sync(pair, value)
+      else {
+        await api.files.setDirection(pair.id, value, pair.revision)
+        if (request === epoch.current) setDirection(value)
+      }
+    } catch (error) {
+      if (request === epoch.current) fail(error)
+    } finally {
+      setBusy(false)
+    }
+  }
   return (
     <article className="pair-card">
       <div className="pair-head">
@@ -1111,7 +1409,7 @@ function PairCard({
           className="icon-button small"
           title="编辑"
           aria-label="编辑同步"
-          disabled={Boolean(job)}
+          disabled={Boolean(job) || busy}
           onClick={() => edit(pair)}
         >
           <Pencil size={14} />
@@ -1120,7 +1418,7 @@ function PairCard({
           className="icon-button small"
           title="删除同步"
           aria-label="删除同步"
-          disabled={Boolean(job)}
+          disabled={Boolean(job) || busy}
           onClick={() => remove(pair)}
         >
           <Trash2 size={14} />
@@ -1142,6 +1440,8 @@ function PairCard({
             {peer ? <PlatformIcon platform={peer.platform} size={13} /> : <Monitor size={13} />}
             {device}
             {offline && <em className="tag">离线</em>}
+            {readOnly && <em className="tag">只读</em>}
+            {missing && <em className="tag">共享不可用</em>}
           </span>
           <code title={remotePath}>{remotePath}</code>
         </div>
@@ -1153,37 +1453,32 @@ function PairCard({
           <Segmented
             label="同步方向"
             value={direction}
-            onChange={(value) => {
-              if (value === direction) return
-              setDirection(value)
-              void api.files
-                .savePair({
-                  id: pair.id,
-                  name: pair.name,
-                  peerId: pair.peerId,
-                  share: pair.share,
-                  shareName: pair.shareName,
-                  remotePath: pair.remotePath,
-                  direction: value,
-                  excludes: pair.excludes
-                })
-                .catch(fail)
-            }}
+            onChange={(value) => void apply('save', value)}
             options={[
-              { value: 'push', label: `本机 → ${device}` },
-              { value: 'pull', label: `${device} → 本机` }
+              { value: 'push', label: `本机 → ${device}`, disabled: blocked || readOnly },
+              { value: 'pull', label: `${device} → 本机`, disabled: blocked }
             ]}
           />
           <button
             className="primary-button"
-            disabled={offline}
+            disabled={blocked || (readOnly && push)}
             title={offline ? `${device} 不在线` : undefined}
-            onClick={() => sync(pair, direction)}
+            onClick={() => void apply('start')}
           >
-            <RefreshCw size={15} />
-            {push ? `同步到 ${device}` : '同步到本机'}
+            {busy ? <Loading /> : <RefreshCw size={15} />}
+            {busy ? '正在核对权限…' : push ? `同步到 ${device}` : '同步到本机'}
           </button>
         </div>
+      )}
+      {!job && (missing || readOnly) && (
+        <p className={missing ? 'hint text-danger' : 'hint'}>
+          {missing
+            ? '原共享文件夹已不可用，请编辑同步设置并确认目标。'
+            : `共享文件夹只读，只能从 ${device} 同步到本机。`}
+          <button className="text-link" disabled={offline || busy} onClick={() => void apply('refresh')}>
+            重新检查权限
+          </button>
+        </p>
       )}
     </article>
   )

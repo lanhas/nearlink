@@ -71,6 +71,7 @@ export function UpdateModal({
   return (
     <Modal
       title="软件更新"
+      dismissible={state.status !== 'installing'}
       onClose={close}
       footer={
         <>

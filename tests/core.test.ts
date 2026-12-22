@@ -330,9 +330,9 @@ test('byte ranges preserve offsets beyond 4 GiB', { skip: process.platform === '
     name: 'sparse-4GiB.bin',
     size: offset + marker.length,
     mime: 'application/octet-stream',
-    sha256: '0'.repeat(64)
+    // SHA-256 of 2**32 zero bytes followed by the marker. A cold sender verifies the entire source.
+    sha256: '256847c60837f71bcfd4e245e3631eefdc09414ce247a5e08e1a303547a25fdc'
   }
-  // This fixture tests the HTTP/SQLite 64-bit boundary, not a full sparse-file hash transfer.
   a.store.saveOutgoing(
     conversation,
     {

@@ -28,6 +28,7 @@
     "dist:linux": "npm run build && electron-builder --linux --x64 --publish never",
     "dist:dir": "npm run build && electron-builder --dir --publish never",
     "smoke": "node --import tsx scripts/smoke.ts",
+    "smoke:ui": "node --import tsx scripts/ui-smoke.ts",
     "smoke:search": "node --import tsx scripts/conversation-search-smoke.ts",
     "smoke:update": "node --import tsx scripts/update-smoke.ts",
     "manifest": "node --import tsx scripts/update-manifest.ts",

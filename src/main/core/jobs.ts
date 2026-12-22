@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -39,6 +39,28 @@ import {
   type Trash,
   type TreeEntry
 } from './tree'
+
+// Do not persist the token. Older databases have the same settings, and
+// lastRun/synced updates must not invalidate an open edit.
+function revisionOf(pair: StoredPair): string {
+  const { id, createdAt, name, localPath, peerId, share, shareName, remotePath, direction, excludes } = pair
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        id,
+        createdAt,
+        name,
+        localPath,
+        peerId,
+        share,
+        shareName,
+        remotePath,
+        direction,
+        excludes
+      ])
+    )
+    .digest('hex')
+}
 
 const MAX_RUNNING = 2
 const KEEP_FINISHED = 30
@@ -201,6 +223,7 @@ async function download(
  * memory; sync pairs and their baselines are stored.
  */
 export class FileJobs {
+  private readonly checking = new Set<string>()
   private jobs: Job[] = []
   private stopping = false
   private timer?: ReturnType<typeof setInterval>
@@ -454,12 +477,35 @@ export class FileJobs {
   }
 
   pairs(): SyncPair[] {
-    return this.context.store.pairs().map(({ synced: _, ...pair }) => pair)
+    return this.context.store
+      .pairs()
+      .map(({ synced: _, ...pair }) => ({ ...pair, revision: revisionOf(pair) }))
   }
+
+  private currentPair(id: string, revision: string): StoredPair {
+    const pair = this.context.store.pair(id)
+    if (!pair || revision !== revisionOf(pair)) throw new Error('同步设置已变更，请重新打开后再试。')
+    return pair
+  }
+
+  private assertIdle(id: string) {
+    if (this.stopping) throw new Error('应用正在退出。')
+    if (this.jobs.some((j) => j.pairId === id && (active(j) || j.state === 'queued')))
+      throw new Error('正在同步，请等待完成或先取消。')
+  }
+
+  private async checkAccess(peerId: string, shareId: string, direction: SyncDirection) {
+    const { store } = this.context
+    if (!store.peer(peerId)?.online) throw new Error('对方设备不在线，请上线后重试。')
+    const share = (await this.shares(peerId)).find((item) => item.id === shareId)
+    if (this.stopping) throw new Error('应用正在退出。')
+    if (!share) throw new Error('对方共享文件夹已不可用。')
+    if (direction === 'push' && share.access !== 'write') throw new Error('共享文件夹只读，无法推送。')
+  }
+
   async savePair(input: SyncPairInput): Promise<string> {
     const store = this.context.store
-    const existing = input.id ? store.pair(input.id) : undefined
-    if (input.id && !existing) throw new Error('这个同步设置已被删除。')
+    let existing = input.id ? this.currentPair(input.id, input.revision ?? '') : undefined
     if (!existing && !input.local) throw new Error('请选择本机文件夹。')
     const localPath = input.local ? await (await this.local(input.local)).base() : existing!.localPath
     const remotePath = input.remotePath.replace(/^\/+|\/+$/g, '')
@@ -467,8 +513,23 @@ export class FileJobs {
       const problem = nameProblem(part, 'linux')
       if (problem) throw new FileError(`对方文件夹路径无效：${problem}`)
     }
-    if (this.jobs.some((j) => j.pairId === input.id && (active(j) || j.state === 'queued')))
-      throw new Error('正在同步，请等待完成或先取消。')
+    const changedTarget =
+      !existing ||
+      existing.localPath !== localPath ||
+      existing.peerId !== input.peerId ||
+      existing.share !== input.share ||
+      existing.remotePath !== remotePath
+    // Metadata-only edits may keep an offline route. Never persist a new route
+    // or direction on the strength of a grant supplied by the renderer.
+    if (changedTarget || existing?.direction !== input.direction) {
+      await this.checkAccess(input.peerId, input.share, input.direction)
+      if (this.stopping) throw new Error('应用正在退出。')
+      if (!store.peer(input.peerId)?.online) throw new Error('对方设备不在线，共享文件夹已不可用。')
+    }
+    if (existing) {
+      existing = this.currentPair(existing.id, revisionOf(existing))
+      this.assertIdle(existing.id)
+    }
     const pair: StoredPair = {
       id: existing?.id ?? randomUUID(),
       name: input.name.trim().slice(0, 80) || basename(localPath) || '同步文件夹',
@@ -488,13 +549,7 @@ export class FileJobs {
       synced: existing?.synced
     }
     // Another folder on either side starts over: the old baseline describes other files.
-    if (
-      existing &&
-      (existing.localPath !== pair.localPath ||
-        existing.peerId !== pair.peerId ||
-        existing.share !== pair.share ||
-        existing.remotePath !== pair.remotePath)
-    ) {
+    if (existing && changedTarget) {
       pair.synced = false
       pair.lastRun = undefined
       store.clearBaseline(pair.id)
@@ -504,30 +559,59 @@ export class FileJobs {
     return pair.id
   }
   removePair(id: string): void {
-    if (this.jobs.some((j) => j.pairId === id && (active(j) || j.state === 'queued')))
-      throw new Error('正在同步，请等待完成或先取消。')
+    this.assertIdle(id)
     this.context.store.deletePair(id)
     this.context.changed()
   }
 
-  /** Makes one side of a pair identical to the other. */
-  sync(pairId: string, direction: SyncDirection): string {
-    const pair = this.context.store.pair(pairId)
-    if (!pair) throw new Error('这个同步设置已被删除。')
-    if (this.jobs.some((j) => j.pairId === pairId && (active(j) || j.state === 'queued')))
-      throw new Error('这个文件夹正在同步。')
-    if (pair.direction !== direction) this.context.store.savePair({ ...pair, direction })
-    const peer = this.context.peerName(pair.peerId)
-    return this.enqueue(
-      {
-        kind: 'sync',
-        title: `${pair.name}：${direction === 'push' ? `本机 → ${peer}` : `${peer} → 本机`}`,
-        peerId: pair.peerId,
-        pairId,
-        direction
-      },
-      (job) => this.mirror(job)
-    )
+  async setDirection(id: string, direction: SyncDirection, revision: string): Promise<void> {
+    await this.applyDirection(id, direction, false, revision)
+  }
+
+  /** Start only after checking the current grant, including same-direction starts. */
+  sync(id: string, direction: SyncDirection, revision?: string): Promise<string> {
+    return this.applyDirection(id, direction, true, revision)
+  }
+
+  private async applyDirection(
+    id: string,
+    direction: SyncDirection,
+    start: boolean,
+    revision?: string
+  ): Promise<string> {
+    const { store } = this.context
+    if (this.checking.has(id)) throw new Error('正在核对同步权限，请稍候。')
+    this.assertIdle(id)
+    const original = store.pair(id)
+    if (!original) throw new Error('这个同步设置已被删除。')
+    const expected = revisionOf(original)
+    if (revision !== undefined && revision !== expected) throw new Error('同步设置已变更，请重试。')
+    this.checking.add(id)
+    try {
+      await this.checkAccess(original.peerId, original.share, direction)
+      // Re-read after the last await. Only update direction on the live record.
+      this.assertIdle(id)
+      const pair = this.currentPair(id, expected)
+      if (!store.peer(pair.peerId)?.online) throw new Error('对方设备不在线，请上线后重试。')
+      if (pair.direction !== direction) store.savePair({ ...pair, direction })
+      if (!start) {
+        this.context.changed()
+        return id
+      }
+      const peer = this.context.peerName(pair.peerId)
+      return this.enqueue(
+        {
+          kind: 'sync',
+          title: `${pair.name}：${direction === 'push' ? `本机 → ${peer}` : `${peer} → 本机`}`,
+          peerId: pair.peerId,
+          pairId: id,
+          direction
+        },
+        (job) => this.mirror(job)
+      )
+    } finally {
+      this.checking.delete(id)
+    }
   }
 
   private async mirror(job: Job): Promise<void> {

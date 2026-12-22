@@ -197,6 +197,21 @@
   padding: 0 6px;
   border-bottom: 1px solid var(--line);
 }
+.pane-filter.search-field {
+  width: clamp(106px, 32%, 176px);
+  height: 28px;
+  gap: 5px;
+  margin: 0 4px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  border-color: var(--line);
+  background: var(--bg);
+}
+.pane-filter.search-field input {
+  min-width: 0;
+  padding: 0;
+  font-size: var(--text-sm);
+}
 .crumbs {
   flex: 1;
   min-width: 0;
@@ -364,11 +379,8 @@
   line-height: 1.6;
   color: var(--sub);
 }
-.pane-message svg {
+.pane-message.error svg {
   color: var(--warning);
-}
-.pane-message.muted {
-  color: var(--faint);
 }
 @container (max-width: 430px) {
   .file-row {

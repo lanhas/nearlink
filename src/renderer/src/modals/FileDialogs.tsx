@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { FolderOpen, FolderPlus, Info, Trash2, TriangleAlert } from 'lucide-react'
 import type {
   FileJob,
@@ -278,11 +278,15 @@ export interface PairDraft {
   remotePath?: string
 }
 
+export type RemoteTargets = Record<string, { share: string; path: string }>
+
 export function PairModal({
   snapshot,
   files,
   pair,
   initial,
+  remoteByPeer,
+  onShares,
   close,
   saved,
   fail
@@ -291,6 +295,8 @@ export function PairModal({
   files: FilesState
   pair?: SyncPair
   initial?: PairDraft
+  remoteByPeer: RemoteTargets
+  onShares: (peerId: string, list: RemoteShare[]) => void
   close: () => void
   saved: (id: string) => void
   fail: (error: unknown) => void
@@ -314,8 +320,16 @@ export function PairModal({
   )
   const [shares, setShares] = useState<RemoteShare[] | null>(null)
   const [sharesError, setSharesError] = useState('')
-  const [share, setShare] = useState(pair?.share ?? initial?.share ?? '')
-  const [remotePath, setRemotePath] = useState(pair?.remotePath ?? initial?.remotePath ?? '')
+  // Each dialog has its own drafts. Editing an existing pair takes precedence over browser history.
+  const [drafts, setDrafts] = useState<RemoteTargets>(() => {
+    const targets = { ...remoteByPeer }
+    const original = pair ?? initial
+    if (original?.peerId && original.share)
+      targets[original.peerId] = { share: original.share, path: original.remotePath ?? '' }
+    return targets
+  })
+  const share = drafts[peerId]?.share ?? ''
+  const remotePath = drafts[peerId]?.path ?? ''
   const [direction, setDirection] = useState<SyncDirection>(pair?.direction ?? 'push')
   const [excludes, setExcludes] = useState((pair?.excludes ?? files.defaultExcludes).join('\n'))
   const [busy, setBusy] = useState(false)
@@ -323,30 +337,108 @@ export function PairModal({
   const device = target?.deviceName ?? '对方设备'
   const online = target?.online ?? false
 
-  useEffect(() => {
+  // Permissions can change while the user types. Keep the draft and controls in place
+  // during background checks. A submit always supersedes any older request.
+  const latest = useRef(0)
+  const checking = useRef(false)
+  const submitting = useRef(false)
+  const checkShares = useCallback(
+    async (force = false) => {
+      if (!peerId || !online || (!force && (checking.current || submitting.current || document.hidden)))
+        return
+      const request = ++latest.current
+      checking.current = true
+      try {
+        const list = await api.files.shares(peerId)
+        if (latest.current !== request) return
+        setShares(list)
+        setSharesError('')
+        onShares(peerId, list)
+        if (list.length)
+          setDrafts((targets) =>
+            targets[peerId]?.share
+              ? targets
+              : { ...targets, [peerId]: { share: list[0].id, path: targets[peerId]?.path ?? '' } }
+          )
+        return list
+      } catch (error) {
+        if (latest.current !== request) return
+        setShares(null)
+        setSharesError(errorMessage(error))
+      } finally {
+        if (latest.current === request) checking.current = false
+      }
+    },
+    [peerId, online, onShares]
+  )
+
+  useLayoutEffect(() => {
     setShares(null)
     setSharesError('')
     if (!peerId || !online) return
-    let alive = true
-    api.files
-      .shares(peerId)
-      .then((list) => {
-        if (!alive) return
-        setShares(list)
-        setShare((current) => (list.some((s) => s.id === current) ? current : (list[0]?.id ?? '')))
-      })
-      .catch((error) => alive && setSharesError(errorMessage(error)))
+    const refresh = () => void checkShares()
+    refresh()
+    window.addEventListener('focus', refresh)
+    const timer = window.setInterval(refresh, 5000)
     return () => {
-      alive = false
+      latest.current++
+      checking.current = false
+      window.removeEventListener('focus', refresh)
+      window.clearInterval(timer)
     }
-  }, [peerId, online])
+  }, [peerId, online, checkShares])
 
-  // An offline device keeps the folder chosen before; it cannot be changed until it is online.
-  const options: RemoteShare[] =
-    shares ??
-    (pair && peerId === pair.peerId ? [{ id: pair.share, name: pair.shareName, access: 'write' }] : [])
+  // File job progress also updates FilesState. Coalesce these bursts.
+  const previousFiles = useRef(files)
+  useEffect(() => {
+    if (previousFiles.current === files) return
+    previousFiles.current = files
+    const timer = window.setTimeout(() => void checkShares(), 350)
+    return () => window.clearTimeout(timer)
+  }, [files, checkShares])
+
+  // Only an existing, unchanged target can be edited without its device online.
+  const offlineShare = !online && pair && peerId === pair.peerId && share === pair.share
+  const unchanged =
+    offlineShare &&
+    remotePath.trim() === pair.remotePath &&
+    localPath === pair.localPath &&
+    direction === pair.direction
+  const options: { id: string; name: string; access?: ShareAccess }[] = online
+    ? (shares ?? [])
+    : offlineShare
+      ? [{ id: pair.share, name: pair.shareName }]
+      : []
   const chosen = options.find((s) => s.id === share)
-  const ready = Boolean((pair || local) && peerId && chosen)
+  const readOnlyPush = chosen?.access === 'read' && direction === 'push'
+  const ready = Boolean((pair || local) && peerId && chosen && (online ? !readOnlyPush : unchanged))
+  const save = async () => {
+    if (submitting.current || !ready || !chosen) return
+    submitting.current = true
+    setBusy(true)
+    try {
+      const verified = online ? (await checkShares(true))?.find((item) => item.id === share) : chosen
+      if (!verified || (online && direction === 'push' && verified.access !== 'write')) return
+      const id = await api.files.savePair({
+        id: pair?.id,
+        revision: pair?.revision,
+        name,
+        local,
+        peerId,
+        share: verified.id,
+        shareName: verified.name,
+        remotePath: remotePath.trim(),
+        direction,
+        excludes: excludes.split('\n')
+      })
+      saved(id)
+    } catch (error) {
+      fail(error)
+    } finally {
+      submitting.current = false
+      setBusy(false)
+    }
+  }
   const choose = () =>
     void api.files
       .addRoot()
@@ -364,9 +456,10 @@ export function PairModal({
       subtitle="让两边的文件夹保持一致：只传送有改动的文件，删除也会同步。被删除的文件，以及另一边改过又将被覆盖的文件，会先移到那台设备的回收站。"
       className="pair-modal"
       onClose={close}
+      dismissible={!busy}
       footer={
         <>
-          <button type="button" className="secondary-button" onClick={close}>
+          <button type="button" className="secondary-button" disabled={busy} onClick={close}>
             取消
           </button>
           <button className="primary-button" type="submit" form="pair-form" disabled={busy || !ready}>
@@ -377,27 +470,10 @@ export function PairModal({
     >
       <form
         id="pair-form"
+        inert={busy}
         onSubmit={(e) => {
           e.preventDefault()
-          if (!chosen) return
-          setBusy(true)
-          void api.files
-            .savePair({
-              id: pair?.id,
-              name,
-              local,
-              peerId,
-              share: chosen.id,
-              shareName: chosen.name,
-              remotePath: remotePath.trim(),
-              direction,
-              excludes: excludes.split('\n')
-            })
-            .then(saved)
-            .catch((error) => {
-              fail(error)
-              setBusy(false)
-            })
+          void save()
         }}
       >
         <label className="field">
@@ -421,8 +497,22 @@ export function PairModal({
         <div className="field-row">
           <label className="field">
             <span>对方设备</span>
-            <select className="select" value={peerId} onChange={(e) => setPeerId(e.target.value)}>
-              {!peers.length && <option value="">没有设备</option>}
+            <select
+              className="select"
+              value={peerId}
+              onChange={(e) => {
+                const next = e.target.value
+                if (!next || next === peerId) return
+                setPeerId(next)
+                setShares(null)
+                setSharesError('')
+              }}
+            >
+              {!target && (
+                <option value={peerId} disabled>
+                  {peerId ? '原设备不可用' : '请选择设备'}
+                </option>
+              )}
               {peers.map((peer) => (
                 <option key={peer.id} value={peer.id}>
                   {peer.deviceName}
@@ -437,8 +527,17 @@ export function PairModal({
               className="select"
               value={chosen ? share : ''}
               disabled={!options.length}
-              onChange={(e) => setShare(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value
+                if (!next || next === share) return
+                setDrafts((targets) => ({ ...targets, [peerId]: { share: next, path: '' } }))
+              }}
             >
+              {options.length > 0 && !chosen && (
+                <option value="" disabled>
+                  请重新选择文件夹
+                </option>
+              )}
               {!options.length && (
                 <option value="">
                   {!online
@@ -460,20 +559,29 @@ export function PairModal({
           </label>
         </div>
         {peerId && !online && (
-          <p className="field-note">
+          <p className="field-note" role="status">
             {device} 不在线，
-            {pair && peerId === pair.peerId ? '仍会使用之前选择的文件夹。' : '上线后才能选择它共享的文件夹。'}
+            {offlineShare
+              ? '仅可保留原文件夹和方向。更改目标或方向后，请等设备上线再保存。'
+              : '上线后才能选择它共享的文件夹。'}
           </p>
         )}
         {sharesError && (
-          <p className="field-note text-danger">
-            {sharesError}
-            {pair && peerId === pair.peerId && ' 仍会使用之前选择的文件夹。'}
+          <p className="field-note text-danger" role="alert">
+            {sharesError}{' '}
+            <button type="button" className="text-link" onClick={() => void checkShares()}>
+              重试
+            </button>
           </p>
         )}
-        {shares && !shares.length && (
+        {shares && !shares.length && !share && (
           <p className="field-note">
-            请先在 {device} 上打开「文件 › 共享设置」，添加文件夹并允许这台设备「可读写」。
+            请先在 {device} 上打开「文件 › 共享设置」，添加文件夹并允许这台设备访问。
+          </p>
+        )}
+        {shares && share && !chosen && (
+          <p className="field-note text-danger" role="alert">
+            原共享文件夹已不可用。请确认设备并重新选择同步目标。
           </p>
         )}
         <label className="field">
@@ -484,7 +592,10 @@ export function PairModal({
             spellCheck={false}
             placeholder="留空表示整个共享文件夹，例如 projects/code"
             value={remotePath}
-            onChange={(e) => setRemotePath(e.target.value)}
+            onChange={(e) => {
+              const path = e.target.value
+              setDrafts((targets) => ({ ...targets, [peerId]: { share, path } }))
+            }}
           />
         </label>
         <div className="field">
@@ -494,11 +605,25 @@ export function PairModal({
             value={direction}
             onChange={setDirection}
             options={[
-              { value: 'push', label: `本机 → ${device}` },
-              { value: 'pull', label: `${device} → 本机` }
+              {
+                value: 'push',
+                label: `本机 → ${device}`,
+                disabled: online ? chosen?.access === 'read' : !offlineShare || pair.direction !== 'push'
+              },
+              {
+                value: 'pull',
+                label: `${device} → 本机`,
+                disabled: !online && (!offlineShare || pair.direction !== 'pull')
+              }
             ]}
           />
-          {chosen?.access === 'read' && <small>这个共享文件夹是只读的，只能从 {device} 同步到本机。</small>}
+          {chosen?.access === 'read' && (
+            <small className={readOnlyPush ? 'text-danger' : undefined} role="status">
+              {readOnlyPush
+                ? `共享文件夹只读。请改为「${device} → 本机」，或在对方设备上授予读写权限。`
+                : `这个共享文件夹是只读的，只能从 ${device} 同步到本机。`}
+            </small>
+          )}
         </div>
         <label className="field">
           <span>

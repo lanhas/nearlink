@@ -14,6 +14,7 @@ import {
 import type { Conversation, Peer, Snapshot, UpdateState } from '../../../shared/types'
 import { lastSeen, listTime, modifierKey } from '../lib/format'
 import { api } from '../lib/api'
+import type { Draft } from './Composer'
 import { Avatar, CountBadge, Mark, PlatformIcon } from '../components/ui'
 
 export type View = 'chat' | 'files' | 'devices' | 'transfers'
@@ -111,6 +112,7 @@ function preview(conversation: Conversation, snapshot: Snapshot): string {
 export function Sidebar({
   snapshot,
   selected,
+  drafts,
   active,
   openConversation,
   openPeer,
@@ -119,6 +121,7 @@ export function Sidebar({
 }: {
   snapshot: Snapshot
   selected: string
+  drafts: Record<string, Draft>
   active: boolean
   openConversation: (id: string) => void
   openPeer: (peer: Peer) => void
@@ -156,6 +159,8 @@ export function Sidebar({
             const peer =
               c.kind === 'direct' ? snapshot.peers.find((p) => c.members.includes(p.id)) : undefined
             const current = active && selected === c.id
+            const draft = drafts[c.id]
+            const pending = !current && draft && (draft.text.trim() || draft.files.length > 0)
             return (
               <button
                 className={'conversation' + (current ? ' selected' : '') + (c.unread ? ' has-unread' : '')}
@@ -177,6 +182,7 @@ export function Sidebar({
                     {c.lastText && <time>{listTime(c.updatedAt)}</time>}
                   </span>
                   <span className="conversation-line">
+                    {pending && <span className="draft-label">草稿</span>}
                     <span className="conversation-preview">{preview(c, snapshot)}</span>
                     <CountBadge count={c.unread} label="条未读" />
                   </span>
@@ -226,7 +232,13 @@ export function Sidebar({
           <div className="sidebar-empty">
             <Wifi size={18} />
             <p>还没有发现设备</p>
-            <span>在同一局域网的另一台设备上打开 Nearlink，会自动出现在这里。</span>
+            <span>
+              {!snapshot.addresses.length
+                ? '请先连接局域网，再查看附近的设备。'
+                : snapshot.discoveryError
+                  ? '自动发现暂时不可用，可以使用对方的连接地址。'
+                  : '在同一局域网的另一台设备上打开 Nearlink，会自动出现在这里。'}
+            </span>
             <button className="secondary-button small" onClick={() => openPanel('connect')}>
               <Plus size={14} />
               通过地址连接

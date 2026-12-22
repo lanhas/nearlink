@@ -1,7 +1,7 @@
 import { net, protocol } from 'electron'
 import { resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { IMAGE_TYPES } from '../shared/types'
+import { mediaResponse } from './core/media'
 import type { Store } from './core/store'
 
 const privileges = { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true }
@@ -34,13 +34,5 @@ export function handleProtocols(rendererRoot: string, store: () => Store): void 
     return net.fetch(pathToFileURL(target).toString())
   })
   // Image previews resolve registered attachment ids, never paths.
-  protocol.handle('nearlink-media', (request) => {
-    const url = new URL(request.url)
-    const id = url.pathname.slice(1)
-    const file = store().transfer(id)
-    if (url.host !== 'file' || !file || !IMAGE_TYPES.has(file.mime) || file.size > 50 * 1024 * 1024)
-      return new Response('Not found', { status: 404 })
-    const path = transferPath(store(), id)
-    return path ? net.fetch(pathToFileURL(path).toString()) : new Response('Pending', { status: 404 })
-  })
+  protocol.handle('nearlink-media', (request) => mediaResponse(request, (id) => store().transfer(id)))
 }

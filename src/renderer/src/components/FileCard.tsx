@@ -1,6 +1,7 @@
 import { ArrowDownToLine, FolderOpen, Hourglass, Pause, RotateCw, Save, X } from 'lucide-react'
-import { IMAGE_TYPES, type Transfer } from '../../../shared/types'
+import { canPreviewImage, type Transfer } from '../../../shared/types'
 import { bytes } from '../lib/format'
+import { ImageThumbnail } from './ImageThumbnail'
 import { FileIcon, fileKind } from './ui'
 
 export type FileAction = 'receive' | 'pause' | 'cancel' | 'reveal' | 'saveAs'
@@ -11,6 +12,24 @@ function caption(file: Transfer): string {
     const receipts = file.receipts
     const complete = receipts.filter((r) => r.state === 'complete').length
     if (receipts.some((r) => r.state === 'transferring')) return `${size} · 对方正在接收`
+    const paused = receipts.filter((r) => r.state === 'paused')
+    if (receipts.length === 1 && paused.length) {
+      const progress = file.size ? ' · ' + Math.floor((100 * paused[0].progress) / file.size) + '%' : ''
+      return `${size} · 对方接收已暂停${progress}`
+    }
+    const failed = receipts.filter((r) => r.state === 'failed').length
+    const cancelled = receipts.filter((r) => r.state === 'cancelled').length
+    if (receipts.length === 1 && failed) return `${size} · 对方接收失败`
+    if (receipts.length === 1 && cancelled) return `${size} · 对方已取消接收`
+    if (paused.length || failed || cancelled) {
+      const summary = [
+        `${complete} 台已接收`,
+        paused.length && `${paused.length} 台暂停`,
+        failed && `${failed} 台失败`,
+        cancelled && `${cancelled} 台取消`
+      ]
+      return `${size} · ${summary.filter(Boolean).join('，')}`
+    }
     if (complete) return `${size} · ${complete > 1 ? `${complete} 台设备` : '对方'}已接收`
     return `${size} · 已分享，原文件保留在本机`
   }
@@ -20,7 +39,7 @@ function caption(file: Transfer): string {
       if (file.error) return file.error
       return `${bytes(file.progress)} / ${size}${file.speed ? ` · ${bytes(file.speed)}/s` : ''}`
     case 'complete':
-      return `${size} · 已接收，校验通过`
+      return `${size} · 已接收 · 接收时校验通过`
     case 'paused':
       return `${bytes(file.progress)} / ${size} · 已暂停`
     case 'failed':
@@ -46,7 +65,7 @@ export function FileCard({
   const incoming = file.direction === 'receive'
   const done = file.state === 'complete'
   const active = file.state === 'transferring'
-  const image = IMAGE_TYPES.has(file.mime) && done && file.size <= 50 * 1024 * 1024
+  const image = done && canPreviewImage(file)
   const peersReceiving = !incoming && file.receipts.some((r) => r.state === 'transferring')
   const percent = file.size ? Math.min(100, (file.progress / file.size) * 100) : done ? 100 : 0
   const receiptPercent = file.receipts.length
@@ -62,15 +81,7 @@ export function FileCard({
     >
       {image && !compact && preview && (
         <button className="image-preview" aria-label={'预览 ' + file.name} onClick={() => preview(file)}>
-          <img
-            src={`nearlink-media://file/${file.id}`}
-            alt={file.name}
-            loading="lazy"
-            draggable={false}
-            onError={(e) => {
-              e.currentTarget.style.display = 'none'
-            }}
-          />
+          <ImageThumbnail key={file.id} id={file.id} alt={file.name} />
         </button>
       )}
       <div className="file-card">

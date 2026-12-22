@@ -44,6 +44,17 @@ function lanInterfaces(): { address: string; netmask: string }[] {
 export function localAddresses(): string[] {
   return [...new Set(lanInterfaces().map((i) => i.address))]
 }
+// Link changes do not necessarily change the set of online peers.
+export function addressWatcher(changed: () => void, read = localAddresses): () => void {
+  const key = () => [...read()].sort().join(',')
+  let previous = key()
+  return () => {
+    const next = key()
+    if (previous === next) return
+    previous = next
+    changed()
+  }
+}
 function broadcasts(): string[] {
   return lanInterfaces().map((i) => {
     const ip = i.address.split('.').map(Number),

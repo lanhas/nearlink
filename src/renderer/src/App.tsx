@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { CircleAlert, CircleCheck, Info, Paperclip, X } from 'lucide-react'
-import type { DraftFile, Peer, SearchResult, Transfer } from '../../shared/types'
+import type { DraftFile, Message, Peer, SearchResult, Transfer } from '../../shared/types'
 import { api } from './lib/api'
 import {
   useAppearance,
@@ -22,7 +22,7 @@ import { TransfersView } from './views/Transfers'
 import { ProfileModal } from './modals/Profile'
 import { SettingsModal } from './modals/Settings'
 import { UpdateModal } from './modals/Update'
-import { ConnectModal, GroupModal, ImagePreview, SearchModal } from './modals/Dialogs'
+import { ConnectModal, ForwardModal, GroupModal, ImagePreview, SearchModal } from './modals/Dialogs'
 
 const MAX_ATTACHMENTS = 32
 
@@ -37,6 +37,10 @@ export default function App() {
   const [panel, setPanel] = useState<Panel>(null)
   const [details, setDetails] = useState<DetailsView>(null)
   const [preview, setPreview] = useState<Transfer | null>(null)
+  const [forwarding, setForwarding] = useState<Message | null>(null)
+  const modalOpen = Boolean(panel || preview || forwarding)
+  const [fileDialogOpen, setFileDialogOpen] = useState(false)
+  const [pendingRoute, setPendingRoute] = useState<{ panel: 'settings' | 'updates' } | { id: string }>()
   const [drafts, setDrafts] = useState<Record<string, Draft>>({})
   const [dragging, setDragging] = useState(false)
   const draftsRef = useRef(drafts)
@@ -67,18 +71,33 @@ export default function App() {
       }
     }
   }, [snapshot, selected])
-  useEffect(() => api?.onOpenPanel(setPanel), [])
-  useEffect(
-    () =>
-      api?.onOpenConversation((id) => {
-        setSelected(id)
-        setView('chat')
-      }),
-    []
-  )
+  // Native menu and notification events bypass the DOM. Defer the most recent
+  // navigation until the user finishes editing or dismisses the current dialog.
+  useEffect(() => api?.onOpenPanel((panel) => setPendingRoute({ panel })), [])
+  useEffect(() => api?.onOpenConversation((id) => setPendingRoute({ id })), [])
+  useEffect(() => {
+    if (!pendingRoute || modalOpen || fileDialogOpen) return
+    setPendingRoute(undefined)
+    if ('panel' in pendingRoute) setPanel(pendingRoute.panel)
+    else {
+      setSelected(pendingRoute.id)
+      setView('chat')
+    }
+  }, [pendingRoute, modalOpen, fileDialogOpen])
+  useEffect(() => {
+    if (!modalOpen && !pendingRoute) return
+    dragDepth.current = 0
+    setDragging(false)
+  }, [modalOpen, pendingRoute])
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.altKey) return
+      if (
+        !(e.metaKey || e.ctrlKey) ||
+        e.altKey ||
+        e.isComposing ||
+        document.querySelector('[aria-modal="true"]')
+      )
+        return
       const key = e.key.toLowerCase()
       if (key === 'k' && !e.shiftKey) {
         e.preventDefault()
@@ -157,7 +176,8 @@ export default function App() {
       </div>
     )
   const conversation = snapshot.conversations.find((c) => c.id === selected)
-  const droppable = view === 'chat' && Boolean(conversation)
+  const chatVisible = !modalOpen && !pendingRoute
+  const droppable = view === 'chat' && Boolean(conversation) && chatVisible
 
   return (
     <div
@@ -199,6 +219,7 @@ export default function App() {
         </header>
       )}
       <div
+        inert={modalOpen}
         className={
           'workspace' + (view === 'files' ? ' wide' : view === 'chat' && details ? ' with-details' : '')
         }
@@ -215,6 +236,7 @@ export default function App() {
           <Sidebar
             snapshot={snapshot}
             selected={selected}
+            drafts={drafts}
             active={view === 'chat'}
             openConversation={openConversation}
             openPeer={openPeer}
@@ -227,7 +249,8 @@ export default function App() {
             snapshot={snapshot}
             conversation={conversation}
             history={history}
-            visible={view === 'chat' && !panel}
+            visible={chatVisible && !dragging}
+            forward={setForwarding}
             draft={drafts[conversation.id] ?? EMPTY_DRAFT}
             setDraft={setDraft}
             addFiles={addFiles}
@@ -241,7 +264,14 @@ export default function App() {
         )}
         {view === 'files' &&
           (files ? (
-            <FilesView snapshot={snapshot} files={files} notify={show} fail={fail} />
+            <FilesView
+              snapshot={snapshot}
+              files={files}
+              notify={show}
+              fail={fail}
+              onDialogChange={setFileDialogOpen}
+              allowAutoReview={!modalOpen && !pendingRoute}
+            />
           ) : (
             <main className="files-main">
               <div className="pane-empty">
@@ -267,7 +297,7 @@ export default function App() {
           />
         )}
       </div>
-      {dragging && (
+      {dragging && droppable && (
         <div className="drop-overlay">
           <div>
             <Paperclip size={34} />
@@ -344,6 +374,18 @@ export default function App() {
         />
       )}
       {panel === 'search' && <SearchModal close={close} fail={fail} jump={jump} />}
+      {forwarding && (
+        <ForwardModal
+          snapshot={snapshot}
+          message={forwarding}
+          close={() => setForwarding(null)}
+          fail={fail}
+          done={(target) => {
+            setForwarding(null)
+            show(`已转发到「${target.title}」`, 'success')
+          }}
+        />
+      )}
       {preview && (
         <ImagePreview
           file={preview}

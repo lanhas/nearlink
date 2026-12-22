@@ -396,7 +396,7 @@ test('one click mirrors changes, deletions and big files both ways', async () =>
   const id = await pair()
 
   // First sync: deletions and overwrites are confirmed first.
-  let run = await settle(a, a.jobs.sync(id, 'push'), ['review'])
+  let run = await settle(a, await a.jobs.sync(id, 'push'), ['review'])
   assert.equal(run.review?.first, true)
   assert.equal(run.review?.deletes, 2)
   a.jobs.confirm(run.id)
@@ -416,20 +416,20 @@ test('one click mirrors changes, deletions and big files both ways', async () =>
   await writeFile(join(local, 'src/main.ts'), 'console.log(2)\n')
   await files(local, { 'src/new.ts': 'new' })
   await rm(join(local, 'src/lib'), { recursive: true })
-  run = await settle(a, a.jobs.sync(id, 'push'))
+  run = await settle(a, await a.jobs.sync(id, 'push'))
   assert.match(run.summary, /已同步/)
   assert.deepEqual(await tree(shared, skip), await tree(local, skip))
   assert.ok((await trashed(b)).includes('lib'))
 
   // Nothing changed: nothing to do.
-  run = await settle(a, a.jobs.sync(id, 'push'))
+  run = await settle(a, await a.jobs.sync(id, 'push'))
   assert.equal(run.summary, '两边已经一致，无需同步。')
 
   // Bob edits; pulling brings Alice in line, deletions included.
   await writeFile(join(shared, 'README.md'), '# code from bob\n')
   await rm(join(shared, 'empty.txt'))
   await files(shared, { 'docs/guide.md': 'guide' })
-  run = await settle(a, a.jobs.sync(id, 'pull'))
+  run = await settle(a, await a.jobs.sync(id, 'pull'))
   assert.deepEqual(await tree(local, skip), await tree(shared, skip))
   assert.ok((await trashed(a)).includes('empty.txt'))
   assert.equal(a.jobs.pairs()[0].direction, 'pull')
@@ -438,7 +438,7 @@ test('one click mirrors changes, deletions and big files both ways', async () =>
   // Both sides changed the same file: pushing asks, then keeps Bob's version in his trash.
   await writeFile(join(shared, 'docs/guide.md'), 'bob edit, longer')
   await writeFile(join(local, 'docs/guide.md'), 'alice edit')
-  run = await settle(a, a.jobs.sync(id, 'push'), ['review'])
+  run = await settle(a, await a.jobs.sync(id, 'push'), ['review'])
   assert.equal(run.review?.conflicts, 1)
   assert.deepEqual(
     run.review?.changes.map((c) => [c.path, c.kind, c.conflict]),
@@ -452,11 +452,11 @@ test('one click mirrors changes, deletions and big files both ways', async () =>
   // Only the sending side changed: copied without comparing contents or asking.
   const later = new Date(Date.now() + 60_000)
   await utimes(join(local, 'README.md'), later, later)
-  run = await settle(a, a.jobs.sync(id, 'push'))
+  run = await settle(a, await a.jobs.sync(id, 'push'))
   assert.deepEqual(run.changes, [{ path: 'README.md', kind: 'update' }])
   // A file touched on the receiving side with the same contents is no conflict.
   await utimes(join(shared, 'src/new.ts'), later, later)
-  run = await settle(a, a.jobs.sync(id, 'push'))
+  run = await settle(a, await a.jobs.sync(id, 'push'))
   assert.deepEqual(run.changes, [])
   for (const root of [local, shared])
     assert.deepEqual(
@@ -487,11 +487,11 @@ test('a first sync of identical copies with different times transfers nothing', 
     direction: 'push',
     excludes: []
   })
-  const run = await settle(a, a.jobs.sync(id, 'push'))
+  const run = await settle(a, await a.jobs.sync(id, 'push'))
   assert.equal(run.summary, '两边已经一致，无需同步。')
   // The baseline now knows both sides; edits are copied without asking.
   await writeFile(join(left, 'f1.txt'), 'changed')
-  const next = await settle(a, a.jobs.sync(id, 'push'))
+  const next = await settle(a, await a.jobs.sync(id, 'push'))
   assert.deepEqual(next.changes, [{ path: 'f1.txt', kind: 'update' }])
   assert.equal(await readFile(join(right, 'f1.txt'), 'utf8'), 'changed')
   a.jobs.removePair(id)
@@ -546,7 +546,7 @@ test('a sync can be cancelled while copying and leaves no partial files', async 
     excludes: []
   })
   await a.jobs.mkdir({ side: 'remote', peer: b.profile.id, share: shareId, path: '' }, 'cancel-target')
-  const started = a.jobs.sync(id, 'push')
+  const started = await a.jobs.sync(id, 'push')
   await eventually(() => job(a, started).bytesDone > 0, 'copying to start')
   a.jobs.cancel(started)
   const run = await settle(a, started, ['cancelled'])

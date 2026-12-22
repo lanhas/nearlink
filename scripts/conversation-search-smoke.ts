@@ -137,6 +137,17 @@ try {
     const tab = (name: string) => panel.getByRole('tab', { name, exact: true })
     const sender = panel.locator('select[aria-label="发送人"]')
     const day = panel.locator('input[aria-label="日期"]')
+    // Only exercise the preference in the disposable profile. Do not post any notifications.
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    const preview = page.getByRole('switch', { name: '通知预览' })
+    await expect(preview).toHaveAttribute('aria-checked', 'true')
+    await preview.click()
+    await expect
+      .poll(() =>
+        page.evaluate(async () => (await window.nearlink.snapshot()).preferences.notificationPreviews)
+      )
+      .toBe(false)
+    await page.keyboard.press('Escape')
     await chat.click()
     await expect(page.locator('.chat-scroll')).toContainText('近期消息 105')
     await expect(page.locator('.chat-scroll')).not.toContainText('私聊原文')

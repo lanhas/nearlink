@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { ArrowRight, CircleHelp, FolderOpen, Forward, Hash, Paperclip, Search, Users } from 'lucide-react'
 import {
   DEFAULT_PORT,
@@ -9,8 +9,9 @@ import {
   type Transfer
 } from '../../../shared/types'
 import { api } from '../lib/api'
-import { highlight } from '../lib/highlight'
+import { excerpt } from '../lib/highlight'
 import { bytes, day, time } from '../lib/format'
+import { previewLoaded } from '../components/ImageThumbnail'
 import { Avatar, Loading, Mark, Modal } from '../components/ui'
 
 export function ConnectModal({
@@ -224,7 +225,7 @@ export function SearchModal({
           setResults(items)
           setCursor(0)
         })
-        .catch(fail)
+        .catch((error) => live && fail(error))
         .finally(() => live && setBusy(false))
     }, 160)
     return () => {
@@ -245,8 +246,15 @@ export function SearchModal({
           aria-label="搜索关键词"
           maxLength={200}
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => {
+            // Never jump to stale results while the next query is debouncing.
+            setResults([])
+            setBusy(Boolean(e.target.value.trim()))
+            setCursor(0)
+            setQuery(e.target.value)
+          }}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return
             if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
               e.preventDefault()
               const step = e.key === 'ArrowDown' ? 1 : -1
@@ -278,11 +286,11 @@ export function SearchModal({
                   {day(result.createdAt)} {time(result.createdAt)}
                 </time>
               </div>
-              <p>{highlight(result.text || files, query)}</p>
+              <p>{excerpt(result.text || files, query.trim())}</p>
               {result.text && files && (
                 <small>
                   <Paperclip size={12} />
-                  <span>{highlight(files, query)}</span>
+                  <span>{excerpt(files, query.trim())}</span>
                 </small>
               )}
             </button>
@@ -314,10 +322,15 @@ export function ImagePreview({
   reveal: () => void
   saveAs: () => void
 }) {
+  // An opened preview must not reuse the thumbnail's decoded resource.
+  const previewId = useId()
+  const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading')
+  const status =
+    state === 'ready' ? '已通过 SHA-256 校验' : state === 'loading' ? '正在校验图片…' : '无法预览'
   return (
     <Modal
       title={file.name}
-      subtitle={`${bytes(file.size)} · 已通过 SHA-256 校验`}
+      subtitle={`${bytes(file.size)} · ${status}`}
       onClose={close}
       className="image-modal"
       footer={
@@ -326,13 +339,26 @@ export function ImagePreview({
             <FolderOpen size={15} />
             在文件夹中显示
           </button>
-          <button className="primary-button" onClick={saveAs}>
+          <button className="primary-button" disabled={state !== 'ready'} onClick={saveAs}>
             另存为
           </button>
         </>
       }
     >
-      <img src={`nearlink-media://file/${file.id}`} alt={file.name} draggable={false} />
+      {state === 'error' ? (
+        <p role="alert">图片可能已更改、丢失或无法读取，请检查本机文件。</p>
+      ) : (
+        <img
+          src={`nearlink-media://file/${file.id}?preview=${encodeURIComponent(previewId)}`}
+          alt={file.name}
+          draggable={false}
+          onLoad={() => {
+            setState('ready')
+            previewLoaded(file.id)
+          }}
+          onError={() => setState('error')}
+        />
+      )}
     </Modal>
   )
 }
@@ -351,13 +377,104 @@ export function ForwardModal({
   done: (conversation: Conversation) => void
 }) {
   const [query, setQuery] = useState('')
-  const [busy, setBusy] = useState('')
+  const [selected, setSelected] = useState('')
+  const [busy, setBusy] = useState(false)
   const q = query.trim().toLowerCase()
   const peers = new Map(snapshot.peers.map((p) => [p.id, p]))
+  const otherId = (c: Conversation) => c.members.find((id) => id !== snapshot.profile.id)
+  const peerFor = (c: Conversation) => (c.kind === 'direct' ? peers.get(otherId(c) ?? '') : undefined)
+  const identifier = (c: Conversation) =>
+    c.kind === 'group' ? c.id.replace(/^group:/, '') : (otherId(c) ?? c.id)
+  // Check the full list before filtering so both steps identify a recipient the same way.
+  const prefixes = new Map<string, number>()
+  for (const c of snapshot.conversations) {
+    if (c.kind === 'self') continue
+    const prefix = identifier(c).slice(0, 8)
+    prefixes.set(prefix, (prefixes.get(prefix) ?? 0) + 1)
+  }
+  const detail = (c: Conversation) => {
+    if (c.kind === 'self') return <small>仅保存在本机</small>
+    const id = identifier(c)
+    const prefix = id.slice(0, 8)
+    const short = id !== prefix && prefixes.get(prefix) === 1
+    const peer = peerFor(c)
+    let context: string
+    if (c.kind === 'group') {
+      const members = c.members
+        .filter((member) => member !== snapshot.profile.id)
+        .map((member) => peers.get(member)?.name || `设备 ${member.slice(0, 8)}`)
+      context = `群聊 · ${c.members.length} 位成员 · ${members.slice(0, 3).join('、')}${members.length > 3 ? ' 等' : ''}`
+    } else {
+      context = peer ? `${peer.online ? '在线' : '离线，上线后送达'} · ${peer.deviceName}` : '等待发现的设备'
+    }
+    return (
+      <>
+        <small className="forward-context" title={context}>
+          {context}
+        </small>
+        <small className="forward-identity">
+          {c.kind === 'group' ? '群聊 ID' : '设备指纹'} <code title={id}>{short ? prefix : id}</code>
+          {short && '…'}
+        </small>
+      </>
+    )
+  }
+  const files = message.attachments.length
+  const target = snapshot.conversations.find((c) => c.id === selected)
+  if (target) {
+    const confirm = async () => {
+      if (busy) return
+      setBusy(true)
+      try {
+        await api.forward(message.id, target.id)
+        done(target)
+      } catch (error) {
+        setBusy(false)
+        fail(error)
+      }
+    }
+    return (
+      <Modal
+        key="confirm"
+        title="转发整条消息"
+        className={busy ? 'forward-modal busy' : 'forward-modal'}
+        onClose={close}
+        dismissible={!busy}
+        footer={
+          <>
+            <button className="secondary-button" disabled={busy} onClick={() => setSelected('')}>
+              重新选择
+            </button>
+            <button className="primary-button" disabled={busy} onClick={() => void confirm()}>
+              {busy ? <Loading /> : <Forward size={15} />}
+              {busy ? '正在转发…' : '确认转发'}
+            </button>
+          </>
+        }
+      >
+        <div className="forward-recipient">
+          <strong>转发给「{target.title}」</strong>
+          {detail(target)}
+        </div>
+        {message.text && <p className="forward-text">{message.text}</p>}
+        {files > 0 && (
+          <div className="forward-attachments">
+            <strong>将一并转发全部 {files} 个附件</strong>
+            {message.attachments.map((file) => (
+              <div key={file.id}>
+                <Paperclip size={14} />
+                <span>{file.name}</span>
+                <small>{bytes(file.size)}</small>
+              </div>
+            ))}
+          </div>
+        )}
+      </Modal>
+    )
+  }
   const conversations = [...snapshot.conversations]
     .sort((a, b) => (a.kind === 'self' ? -1 : b.kind === 'self' ? 1 : b.updatedAt - a.updatedAt))
     .filter((c) => !q || c.title.toLowerCase().includes(q))
-  const files = message.attachments.length
   const summary = message.text
     ? message.text.length > 60
       ? message.text.slice(0, 60) + '…'
@@ -365,7 +482,8 @@ export function ForwardModal({
     : `${files} 个文件`
   return (
     <Modal
-      title="转发到"
+      key="choose"
+      title="选择转发会话"
       subtitle={files && message.text ? `${summary}（含 ${files} 个文件）` : summary}
       className="forward-modal"
       onClose={close}
@@ -382,24 +500,9 @@ export function ForwardModal({
       </div>
       <div className="forward-list">
         {conversations.map((c) => {
-          const peer =
-            c.kind === 'direct'
-              ? peers.get(c.members.find((id) => id !== snapshot.profile.id) ?? '')
-              : undefined
+          const peer = peerFor(c)
           return (
-            <button
-              key={c.id}
-              className="forward-target"
-              disabled={Boolean(busy)}
-              onClick={() => {
-                setBusy(c.id)
-                void api
-                  .forward(message.id, c.id)
-                  .then(() => done(c))
-                  .catch(fail)
-                  .finally(() => setBusy(''))
-              }}
-            >
+            <button key={c.id} className="forward-target" onClick={() => setSelected(c.id)}>
               {c.kind === 'direct' ? (
                 <Avatar profile={peer} size={34} online={peer?.online ?? false} />
               ) : (
@@ -408,18 +511,10 @@ export function ForwardModal({
                 </span>
               )}
               <span>
-                <strong>{c.title}</strong>
-                <small>
-                  {c.kind === 'self'
-                    ? '仅保存在本机'
-                    : c.kind === 'group'
-                      ? `群聊 · ${c.members.length} 位成员`
-                      : peer
-                        ? `${peer.deviceName}${peer.online ? ' · 在线' : ' · 离线，上线后送达'}`
-                        : '设备'}
-                </small>
+                <strong title={c.title}>{c.title}</strong>
+                {detail(c)}
               </span>
-              {busy === c.id ? <Loading /> : <Forward size={15} />}
+              <ArrowRight size={15} />
             </button>
           )
         })}

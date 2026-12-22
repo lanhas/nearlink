@@ -105,6 +105,7 @@ export type Appearance = 'system' | 'light' | 'dark'
 export interface Preferences {
   appearance: Appearance
   notifications: boolean
+  notificationPreviews: boolean
   openAtLogin: boolean
 }
 
@@ -245,6 +246,8 @@ export interface SyncRun {
 
 /** A local folder kept identical to a folder another device shares, one direction at a time. */
 export interface SyncPair {
+  /** Version of the editable settings. Independent of job progress and run statistics. */
+  revision: string
   id: string
   name: string
   localPath: string
@@ -260,6 +263,8 @@ export interface SyncPair {
 }
 
 export interface SyncPairInput {
+  /** Required when editing an existing pair. */
+  revision?: string
   id?: string
   name: string
   /** Required for a new pair; an edit without it keeps the local folder. */
@@ -354,9 +359,10 @@ export interface FilesAPI {
   removeShare(id: string): Promise<void>
   revealShare(id: string): Promise<void>
   savePair(pair: SyncPairInput): Promise<string>
+  setDirection(id: string, direction: SyncDirection, revision: string): Promise<void>
   removePair(id: string): Promise<void>
   /** Starts syncing a pair in the given direction; returns the job id. */
-  sync(pairId: string, direction: SyncDirection): Promise<string>
+  sync(pairId: string, direction: SyncDirection, revision: string): Promise<string>
   confirm(jobId: string): Promise<void>
   cancel(jobId: string): Promise<void>
   clearJobs(): Promise<void>
@@ -378,10 +384,11 @@ export interface NearlinkAPI {
   onOpenPanel(listener: (panel: 'updates' | 'settings') => void): () => void
   snapshot(): Promise<Snapshot>
   history(conversationId: string, before?: number): Promise<HistoryPage>
+  transferStates(conversationId: string, ids: string[]): Promise<Transfer[]>
   direct(peerId: string): Promise<string>
   createGroup(title: string, peerIds: string[]): Promise<string>
   send(conversationId: string, text: string, tokens: string[]): Promise<void>
-  read(conversationId: string): Promise<void>
+  read(conversationId: string, through?: number): Promise<void>
   updateProfile(profile: ProfileUpdate): Promise<void>
   setPreferences(preferences: Partial<Preferences>): Promise<Preferences>
   chooseAvatar(): Promise<string | null>
@@ -418,7 +425,15 @@ export interface NearlinkAPI {
 export const DISCOVERY_PORT = 45875
 /** Default HTTPS port for device connections; a free port is chosen if it is taken. */
 export const DEFAULT_PORT = 45876
+export const TRANSFER_BATCH = 256
+export const MAX_COPY_CHARS = 1_000_000
 export const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
+export const MAX_PREVIEW_BYTES = 50 * 1024 * 1024
+export const canPreviewImage = (file: Pick<Attachment, 'mime' | 'size'>): boolean =>
+  IMAGE_TYPES.has(file.mime) &&
+  Number.isSafeInteger(file.size) &&
+  file.size > 0 &&
+  file.size <= MAX_PREVIEW_BYTES
 export const COLORS = ['#b47756', '#6c8d78', '#6f86ad', '#a17c9d', '#b49a57', '#6c9b9e']
 /** Concurrent incoming file transfers; further requests wait in a queue. */
 export const MAX_ACTIVE_RECEIVES = 3

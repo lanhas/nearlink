@@ -60,6 +60,18 @@ export function SettingsModal({
       </section>
       <section className="setting row">
         <div>
+          <h3>通知预览</h3>
+          <p>关闭后，系统通知将隐藏发送人、群名、正文和文件名。</p>
+        </div>
+        <Switch
+          label="通知预览"
+          checked={preferences.notificationPreviews}
+          disabled={!preferences.notifications}
+          onChange={(notificationPreviews) => update({ notificationPreviews })}
+        />
+      </section>
+      <section className="setting row">
+        <div>
           <h3>登录时启动</h3>
           <p>
             {snapshot.canOpenAtLogin

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { fileType } from '../../shared/fileType'
 import { linkify } from '../../shared/linkify'
+import { searchFold } from '../../shared/search'
 import {
   IMAGE_TYPES,
   type Attachment,
@@ -32,7 +33,17 @@ export interface Delivery {
 }
 /** A peer stays online while its hellos keep arriving; the node re-checks every 5 seconds. */
 export const ONLINE_WINDOW = 16_000
-const SCHEMA_VERSION = 3
+// A live device can stop reporting a particular transfer. This only changes the
+// sender's activity indicator, never the download or its resumable bytes.
+export const RECEIPT_WINDOW = 120_000
+// A silent peer may time out before the next connection attempt reports a disconnect.
+// Use the same effective state for message cards, the recent list and global statistics.
+const RECEIPT_STATE = `CASE WHEN state='transferring' AND
+  (expires_at<=? OR peer_id IN (SELECT id FROM peers WHERE last_seen<=?))
+  THEN 'paused' ELSE state END`
+const RECEIPTS = 'receipts LEFT JOIN receipt_activity USING(file_id,peer_id)'
+const ACTIVE_SENDS = `SELECT file_id FROM ${RECEIPTS} WHERE ${RECEIPT_STATE}='transferring'`
+const SCHEMA_VERSION = 4
 /** Sizes and modification times of a file on both sides right after it was last synced. */
 export interface Base {
   size: number
@@ -40,7 +51,7 @@ export interface Base {
   remote: number
 }
 /** A sync pair as stored; `synced` is set once a baseline exists, even an empty one. */
-export type StoredPair = SyncPair & { synced?: boolean }
+export type StoredPair = Omit<SyncPair, 'revision'> & { synced?: boolean }
 
 export const directId = (a: string, b: string): string =>
   `dm:${createHash('sha256').update([a, b].sort().join(':')).digest('hex')}`
@@ -53,10 +64,26 @@ export function attachmentSummary(attachments: Pick<Attachment, 'name' | 'mime'>
   return attachments.length > 1 ? `${first} 等 ${attachments.length} 个` : first
 }
 
+/** Use native SQLite for ASCII and Han searches. Only fixed SQL fragments are composed here. */
+function searchConditions(keyword: string) {
+  const contains = (field: string) => {
+    let value = field
+    if (/[^\x00-\x7f\p{Script=Han}]/u.test(keyword)) value = `search_fold(${field})`
+    else if (/[a-z]/.test(keyword)) {
+      value = `lower(${field})`
+      // These two non-ASCII letters can lowercase into an ASCII search term.
+      if (keyword.includes('i')) value = `replace(${value}, 'İ', 'i\u0307')`
+      if (keyword.includes('k')) value = `replace(${value}, 'K', 'k')`
+    }
+    return `instr(${value}, $keyword)>0`
+  }
+  return { text: contains('m.text'), file: contains("json_extract(t.metadata,'$.name')") }
+}
+
 function matchingFile(row: Row, request: ConversationSearch, query: string): ConversationFile | undefined {
   if (!row.metadata) return
   const { id, name, mime, size } = JSON.parse(row.metadata as string) as Attachment
-  if (query && !name.toLowerCase().includes(query)) return
+  if (query && !searchFold(name).includes(query)) return
   if (request.tab === 'media' || request.fileType) {
     const type = fileType(mime, name)
     if (request.tab === 'media' ? type !== 'image' && type !== 'video' : type !== request.fileType) return
@@ -82,6 +109,7 @@ export class Store {
   ) {
     mkdirSync(dataDir, { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(join(dataDir, 'nearlink.sqlite'))
+    this.db.function('search_fold', { deterministic: true }, (value) => searchFold(String(value)))
     // Every statement is idempotent, so an older release can still open this database.
     this.db.exec(`
       PRAGMA journal_mode=WAL;
@@ -99,6 +127,12 @@ export class Store {
       CREATE TABLE IF NOT EXISTS transfers (id TEXT PRIMARY KEY, metadata TEXT NOT NULL, message_id TEXT NOT NULL REFERENCES messages(id), sender_id TEXT NOT NULL, direction TEXT NOT NULL, state TEXT NOT NULL, progress INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', local_path TEXT NOT NULL DEFAULT '', source_path TEXT NOT NULL DEFAULT '');
       CREATE INDEX IF NOT EXISTS transfers_message ON transfers(message_id);
       CREATE TABLE IF NOT EXISTS receipts (file_id TEXT NOT NULL, peer_id TEXT NOT NULL, state TEXT NOT NULL, progress INTEGER NOT NULL, PRIMARY KEY(file_id,peer_id));
+      CREATE TABLE IF NOT EXISTS receipt_activity (
+        file_id TEXT NOT NULL, peer_id TEXT NOT NULL, sequence INTEGER, expires_at INTEGER,
+        PRIMARY KEY(file_id,peer_id),
+        FOREIGN KEY(file_id,peer_id) REFERENCES receipts(file_id,peer_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS receipt_expiry ON receipt_activity(expires_at) WHERE expires_at IS NOT NULL;
       CREATE TABLE IF NOT EXISTS shares (id TEXT PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS sync_pairs (id TEXT PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS sync_baseline (pair_id TEXT NOT NULL, key TEXT NOT NULL, size INTEGER NOT NULL, local REAL NOT NULL, remote REAL NOT NULL, PRIMARY KEY(pair_id,key));
@@ -107,6 +141,8 @@ export class Store {
     `)
     if (!this.sql('SELECT key FROM meta WHERE key=?').get('profile')) this.setProfile(initial)
     if (this.profile.id !== initial.id) throw new Error('数据库和设备身份不匹配。请恢复完整的数据目录。')
+    // A receipt in a previous process is historical progress, not evidence of a live transfer.
+    this.pauseReceipts()
     this.addConversation({
       id: `self:${initial.id}`,
       kind: 'self',
@@ -148,6 +184,8 @@ export class Store {
     const previous = this.sql('SELECT * FROM peers WHERE id=?').get(profile.id) as Row | undefined
     const json = JSON.stringify(profile)
     const now = Date.now()
+    // A new hello must not revive a previous session's progress. Wait for a fresh receipt.
+    if (previous && now - Number(previous.last_seen) >= ONLINE_WINDOW) this.pauseReceipts(profile.id)
     this.sql(
       `INSERT INTO peers VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET profile=excluded.profile,host=excluded.host,port=excluded.port,last_seen=excluded.last_seen`
     ).run(profile.id, json, host, port, now)
@@ -178,13 +216,22 @@ export class Store {
     const row = this.sql('SELECT * FROM peers WHERE id=?').get(id) as Row | undefined
     return row ? this.mapPeer(row, Date.now()) : undefined
   }
+  private pauseReceipts(peerId?: string): void {
+    if (peerId !== undefined)
+      this.sql("UPDATE receipts SET state='paused' WHERE peer_id=? AND state='transferring'").run(peerId)
+    else this.sql("UPDATE receipts SET state='paused' WHERE state='transferring'").run()
+  }
   offline(id: string): void {
-    this.sql('UPDATE peers SET last_seen=MIN(last_seen,?) WHERE id=?').run(
-      Date.now() - ONLINE_WINDOW - 1000,
-      id
+    const cutoff = Date.now() - ONLINE_WINDOW
+    const result = this.sql('UPDATE peers SET last_seen=? WHERE id=? AND last_seen>?').run(
+      cutoff - 1000,
+      id,
+      cutoff
     )
+    if (result.changes) this.pauseReceipts(id)
   }
   offlineAll(): void {
+    this.pauseReceipts()
     this.sql('UPDATE peers SET last_seen=MIN(last_seen,?)').run(Date.now() - ONLINE_WINDOW - 1000)
   }
 
@@ -255,12 +302,16 @@ export class Store {
       ).n
     )
   }
-  read(id: string): boolean {
+  read(id: string, through = Number.MAX_SAFE_INTEGER): boolean {
+    const row = this.sql('SELECT max(seq) AS seq FROM messages WHERE conversation_id=? AND seq<=?').get(
+      id,
+      through
+    ) as Row
+    if (!row.seq) return false
     return (
       Number(
-        this.sql(
-          'UPDATE conversations SET read_seq=COALESCE((SELECT max(seq) FROM messages WHERE conversation_id=?),0) WHERE id=? AND read_seq<COALESCE((SELECT max(seq) FROM messages WHERE conversation_id=?),0)'
-        ).run(id, id, id).changes
+        this.sql('UPDATE conversations SET read_seq=? WHERE id=? AND read_seq<?').run(row.seq, id, row.seq)
+          .changes
       ) > 0
     )
   }
@@ -298,13 +349,16 @@ export class Store {
     return row ? this.mapMessage(row) : undefined
   }
   search(query: string): SearchResult[] {
-    const q = query.trim().toLowerCase().slice(0, 200)
+    const q = searchFold(query.trim().slice(0, 200))
     if (!q) return []
+    const matches = searchConditions(q)
     const titles = new Map(this.conversations().map((c) => [c.id, c.title]))
     return (
       this.sql(
-        `${this.messageSelect} WHERE instr(lower(m.text),?)>0 OR instr(lower(m.attachments),?)>0 ORDER BY seq DESC LIMIT 60`
-      ).all(q, q) as Row[]
+        `${this.messageSelect} WHERE ${matches.text} OR (m.attachments!='[]' AND EXISTS (
+           SELECT 1 FROM transfers t WHERE t.message_id=m.id AND ${matches.file}
+         )) ORDER BY seq DESC LIMIT 60`
+      ).all({ $keyword: q }) as Row[]
     ).map((r) => ({
       ...this.mapMessage(r),
       conversationTitle: titles.get(r.conversation_id as string) || '会话'
@@ -314,11 +368,9 @@ export class Store {
   /** Stream one conversation newest first. Page by message so a multi-file message is never split. */
   searchConversation(request: ConversationSearch): ConversationPage {
     const { conversationId, tab, senderId, from, until, before } = request
-    const query = request.query.trim().toLowerCase()
+    const query = searchFold(request.query.trim())
     const filesOnly = tab === 'files' || tab === 'media'
-    // SQLite lower() handles ASCII only. Skip obvious misses for common queries,
-    // leaving other scripts to JavaScript's Unicode matching.
-    const keyword = /^[\x00-\x7f\p{Script=Han}]+$/u.test(query) ? query : null
+    const matches = searchConditions(query)
     const page: ConversationPage = { results: [], hasMore: false }
     const rows = this.sql(
       `SELECT m.seq, m.id, m.sender_id, m.created_at, CASE WHEN $files THEN '' ELSE m.text END AS text,
@@ -330,14 +382,14 @@ export class Store {
          AND (NOT $links OR instr(m.text, '://')>0)
          AND (NOT $files OR m.attachments!='[]')
          AND ($keyword IS NULL
-              OR (NOT $files AND instr(lower(m.text), $keyword)>0)
-              OR (t.metadata IS NOT NULL AND instr(lower(json_extract(t.metadata, '$.name')), $keyword)>0))
+              OR (NOT $files AND ${matches.text})
+              OR (t.metadata IS NOT NULL AND ${matches.file}))
        ORDER BY m.seq DESC`
     ).iterate({
       $id: conversationId,
       $files: Number(filesOnly),
       $links: Number(tab === 'links'),
-      $keyword: keyword,
+      $keyword: query || null,
       $before: before ?? Number.MAX_SAFE_INTEGER,
       $sender: senderId ?? null,
       $from: from ?? null,
@@ -345,8 +397,9 @@ export class Store {
     })
     for (const row of rows as Iterable<Row>) {
       const text = row.text as string
-      const file = matchingFile(row, request, query)
-      if (!file && (filesOnly || (query && !text.toLowerCase().includes(query)))) continue
+      // A text hit in “all” can admit other attachments from the same message.
+      const file = matchingFile(row, request, filesOnly ? '' : query)
+      if (filesOnly && !file) continue
       if (tab === 'links' && !linkify(text).some((segment) => segment.url)) continue
 
       let hit = page.results.at(-1)
@@ -447,7 +500,7 @@ export class Store {
           },
           conversation.members.filter((id) => id !== this.profile.id)
         )
-      this.read(conversation.id)
+      // Only the visible conversation advances its read cursor, never a background forward.
     })
   }
   receive(event: WireEvent): boolean {
@@ -494,12 +547,13 @@ export class Store {
     this.sql('UPDATE deliveries SET done=1 WHERE rowid=?').run(rowid)
   }
 
-  private withReceipts(rows: Row[]): Transfer[] {
+  private withReceipts(rows: Row[], now = Date.now()): Transfer[] {
     if (!rows.length) return []
     const receipts = new Map<string, Receipt[]>()
     for (const row of this.sql(
-      'SELECT * FROM receipts WHERE file_id IN (SELECT value FROM json_each(?))'
-    ).all(JSON.stringify(rows.map((r) => r.id))) as Row[]) {
+      `SELECT file_id, peer_id, progress, ${RECEIPT_STATE} AS state
+       FROM ${RECEIPTS} WHERE file_id IN (SELECT value FROM json_each(?))`
+    ).all(now, now - ONLINE_WINDOW, JSON.stringify(rows.map((r) => r.id))) as Row[]) {
       const list = receipts.get(row.file_id as string) || []
       list.push({ peerId: row.peer_id as string, state: row.state as string, progress: Number(row.progress) })
       receipts.set(row.file_id as string, list)
@@ -521,11 +575,14 @@ export class Store {
   }
   /** The most recent transfers, plus active ones and any listed ids, newest first. */
   transfers(limit = 300, include: string[] = []): Transfer[] {
+    const now = Date.now()
     return this.withReceipts(
       this.sql(
         `SELECT * FROM transfers WHERE rowid IN (SELECT rowid FROM transfers ORDER BY rowid DESC LIMIT ?)
-          OR state='transferring' OR id IN (SELECT value FROM json_each(?)) ORDER BY rowid DESC`
-      ).all(limit, JSON.stringify(include)) as Row[]
+          OR state='transferring' OR id IN (${ACTIVE_SENDS})
+          OR id IN (SELECT value FROM json_each(?)) ORDER BY rowid DESC`
+      ).all(limit, now, now - ONLINE_WINDOW, JSON.stringify(include)) as Row[],
+      now
     )
   }
   /** Transfers belonging to the given messages, e.g. one page of history. */
@@ -537,20 +594,32 @@ export class Store {
       ).all(JSON.stringify(messageIds)) as Row[]
     )
   }
+  /** Refresh only the requested attachments, scoped to their conversation. */
+  transferStates(conversationId: string, ids: string[]): Transfer[] {
+    if (!ids.length) return []
+    return this.withReceipts(
+      this.sql(
+        `SELECT t.* FROM transfers t JOIN messages m ON m.id=t.message_id
+         WHERE t.id IN (SELECT value FROM json_each(?)) AND m.conversation_id=?`
+      ).all(JSON.stringify(ids), conversationId) as Row[]
+    )
+  }
   transfer(id: string): Transfer | undefined {
     const row = this.sql('SELECT * FROM transfers WHERE id=?').get(id) as Row | undefined
     return row ? this.withReceipts([row])[0] : undefined
   }
   transferStats(): Omit<TransferStats, 'queued'> {
+    const now = Date.now()
     const row = this.sql(
       `SELECT
-        coalesce(sum(state='transferring'),0) AS active,
+        coalesce(sum(state='transferring' OR (direction='send' AND id IN
+          (${ACTIVE_SENDS}))),0) AS active,
         coalesce(sum(direction='receive' AND state IN ('offered','paused','failed')),0) AS pending,
         coalesce(sum(direction='receive' AND state='complete'),0) AS received,
         coalesce(sum(CASE WHEN direction='receive' AND state='complete' THEN json_extract(metadata,'$.size') END),0) AS received_bytes,
         coalesce(sum(direction='send'),0) AS sent
       FROM transfers`
-    ).get() as Row
+    ).get(now, now - ONLINE_WINDOW) as Row
     return {
       active: Number(row.active),
       pending: Number(row.pending),
@@ -559,10 +628,53 @@ export class Store {
       sent: Number(row.sent)
     }
   }
-  receipt(fileId: string, peerId: string, state: string, progress: number): void {
-    this.sql(
-      "INSERT INTO receipts VALUES (?,?,?,?) ON CONFLICT(file_id,peer_id) DO UPDATE SET state=excluded.state,progress=excluded.progress WHERE receipts.state!='complete' OR excluded.state='complete'"
-    ).run(fileId, peerId, state, progress)
+  // Allocate before starting the asynchronous request. Persist across restarts and
+  // retries, without depending on the wall clocks of either device.
+  nextReceiptSequence(): number {
+    const row = this.sql(
+      `INSERT INTO meta(key,value) VALUES ('receipt-sequence',1)
+       ON CONFLICT(key) DO UPDATE SET value=value+1 RETURNING value`
+    ).get() as Row
+    return Number(row.value)
+  }
+  expireReceipts(): boolean {
+    const now = Date.now()
+    if (!this.sql('SELECT 1 FROM receipt_activity WHERE expires_at<=? LIMIT 1').get(now)) return false
+    this.transaction(() => {
+      this.sql(
+        `UPDATE receipts SET state='paused' WHERE state='transferring' AND (file_id,peer_id)
+        IN (SELECT file_id,peer_id FROM receipt_activity WHERE expires_at<=?)`
+      ).run(now)
+      this.sql('UPDATE receipt_activity SET expires_at=NULL WHERE expires_at<=?').run(now)
+    })
+    return true
+  }
+  receipt(fileId: string, peerId: string, state: string, progress: number, sequence?: number): void {
+    this.transaction(() => {
+      const previous = this.sql(
+        `SELECT state,progress,sequence FROM ${RECEIPTS} WHERE file_id=? AND peer_id=?`
+      ).get(fileId, peerId) as Row | undefined
+      if (previous?.state === 'complete') return
+      if (previous && previous.sequence !== null) {
+        if (sequence === undefined || sequence <= Number(previous.sequence)) return
+      } else if (previous && sequence === undefined) {
+        // Legacy peers have no ordering information. Allow a forward resume after
+        // pausing, but a late progress packet cannot undo a failed hash or cancel.
+        if (state === 'transferring' || state === 'paused') {
+          if (previous.state === 'failed' || previous.state === 'cancelled') return
+          const paused = state === 'paused' && previous.state === 'transferring'
+          if (paused ? progress < Number(previous.progress) : progress <= Number(previous.progress)) return
+        }
+      }
+      this.sql(
+        `INSERT INTO receipts VALUES (?,?,?,?)
+         ON CONFLICT(file_id,peer_id) DO UPDATE SET state=excluded.state,progress=excluded.progress`
+      ).run(fileId, peerId, state, progress)
+      this.sql(
+        `INSERT INTO receipt_activity(file_id,peer_id,sequence,expires_at) VALUES (?,?,?,?)
+         ON CONFLICT(file_id,peer_id) DO UPDATE SET sequence=excluded.sequence,expires_at=excluded.expires_at`
+      ).run(fileId, peerId, sequence ?? null, state === 'transferring' ? Date.now() + RECEIPT_WINDOW : null)
+    })
   }
   updateTransfer(
     id: string,

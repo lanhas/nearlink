@@ -1,7 +1,19 @@
-import { ArrowRight, CircleHelp, Copy, Monitor, Pencil, Plus, TriangleAlert, Wifi } from 'lucide-react'
+import { useState } from 'react'
+import {
+  ArrowRight,
+  CircleHelp,
+  Copy,
+  Monitor,
+  Pencil,
+  Plus,
+  Search,
+  TriangleAlert,
+  Wifi
+} from 'lucide-react'
 import { DISCOVERY_PORT, type Peer, type Platform, type Snapshot } from '../../../shared/types'
 import { lastSeen, platformName } from '../lib/format'
-import { Avatar, Empty, PlatformIcon } from '../components/ui'
+import { filterDevices, type DeviceStatus } from '../lib/listFilters'
+import { Avatar, Empty, PlatformIcon, Segmented } from '../components/ui'
 
 function FirewallHelp({ platform, port }: { platform: Platform; port: number }) {
   return (
@@ -43,10 +55,12 @@ export function DevicesView({
   connect: () => void
   copy: (text: string, notice: string) => void
 }) {
-  const peers = [...snapshot.peers].sort(
-    (a, b) => Number(b.online) - Number(a.online) || b.lastSeen - a.lastSeen
-  )
-  const online = peers.filter((p) => p.online).length
+  const [query, setQuery] = useState('')
+  const [status, setStatus] = useState<DeviceStatus>('all')
+  const peers = filterDevices(snapshot.peers, query, status)
+  const online = snapshot.peers.filter((p) => p.online).length
+  const total = snapshot.peers.length
+  const noAddress = !snapshot.addresses.length
   return (
     <main className="page-main">
       <header className="page-head">
@@ -54,10 +68,10 @@ export function DevicesView({
           <Monitor size={18} />
           设备
         </h2>
-        {snapshot.discoveryError ? (
+        {noAddress || snapshot.discoveryError ? (
           <span className="status-pill warning">
             <TriangleAlert size={13} />
-            自动发现不可用
+            {noAddress ? '未检测到局域网地址' : '自动发现不可用'}
           </span>
         ) : (
           <span className="status-pill">
@@ -99,7 +113,7 @@ export function DevicesView({
                 </button>
               ))
             ) : (
-              <span className="muted">未检测到局域网连接，请连接 Wi-Fi 或网线。</span>
+              <span className="muted">请连接 Wi-Fi 或网线，确认本机已获取局域网 IPv4 地址。</span>
             )}
           </div>
         </section>
@@ -112,13 +126,37 @@ export function DevicesView({
         <div className="section-title">
           <h3>
             附近设备
-            <small>{peers.length ? `${online} 台在线 · 共 ${peers.length} 台` : ''}</small>
+            <small>{total ? `${online} 台在线 · 共 ${total} 台` : ''}</small>
           </h3>
           <button className="text-link" onClick={connect}>
             <Plus size={15} />
             通过地址连接
           </button>
         </div>
+        {total > 0 && (
+          <div className="list-filters">
+            <label className="search-field">
+              <Search size={16} />
+              <input
+                type="search"
+                aria-label="搜索设备"
+                placeholder="搜索设备名称、用户或地址"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+              />
+            </label>
+            <Segmented<DeviceStatus>
+              label="设备状态"
+              value={status}
+              options={[
+                { value: 'all', label: '全部' },
+                { value: 'online', label: '在线' },
+                { value: 'offline', label: '离线' }
+              ]}
+              onChange={setStatus}
+            />
+          </div>
+        )}
         {peers.length > 0 && (
           <div className="device-grid">
             {peers.map((peer) => (
@@ -133,15 +171,17 @@ export function DevicesView({
                     {peer.online ? '在线' : lastSeen(peer.lastSeen)}
                   </span>
                 </div>
-                <h4>{peer.deviceName}</h4>
+                <h4 title={peer.deviceName}>{peer.deviceName}</h4>
                 <p>
-                  {peer.name}
+                  <span className="peer-name" title={peer.name}>
+                    {peer.name}
+                  </span>
                   <span aria-hidden="true">·</span>
                   <PlatformIcon platform={peer.platform} size={13} />
                   {platformName(peer.platform)}
                 </p>
                 <div className="device-card-foot">
-                  <code>{peer.host}</code>
+                  <code title={`${peer.host}:${peer.port}`}>{peer.host}</code>
                   <span>
                     开始对话 <ArrowRight size={14} />
                   </span>
@@ -150,10 +190,28 @@ export function DevicesView({
             ))}
           </div>
         )}
-        {!peers.length && (
+        {!total && (
           <Empty icon={<Wifi size={30} />} title="还没有发现附近设备">
-            在同一局域网的其他电脑上安装并打开 Nearlink，设备会自动出现在这里。
+            {noAddress
+              ? '请先将两台设备连接到同一局域网。'
+              : snapshot.discoveryError
+                ? '请在对方的「设备」页面复制连接地址，再选择「通过地址连接」。'
+                : '在同一局域网的其他电脑上安装并打开 Nearlink，设备会自动出现在这里。'}
           </Empty>
+        )}
+        {total > 0 && !peers.length && (
+          <p className="list-empty" role="status">
+            没有符合条件的设备。{' '}
+            <button
+              className="text-link small"
+              onClick={() => {
+                setQuery('')
+                setStatus('all')
+              }}
+            >
+              显示全部设备
+            </button>
+          </p>
         )}
         <FirewallHelp platform={snapshot.profile.platform} port={snapshot.port} />
       </div>

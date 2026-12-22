@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { directId, Store } from '../src/main/core/store'
+import { searchExcerpt } from '../src/shared/search'
 import type { ConversationSearch } from '../src/shared/types'
 import { conversationSearchSchema } from '../src/shared/validation'
 
@@ -73,6 +74,8 @@ before(async () => {
     // Push the first attachments beyond both the history and recent transfer windows.
     for (let i = 1; i <= 120; i++) add(peer, start + 200 - i, `记录 ${i}`, ['a.bin', 'b.bin', 'c.bin'])
     add(me, start, '早期记录 50%_Plan https://example.test', ['项目.XLSX', '海报.PNG'], notes)
+    add(me, start, 'İ 预览 RÉSUMÉ · ΟΣ · Kelvin', ['ĬNDEX.txt', 'İ.PDF'], notes)
+    add(me, start, 'İ'.repeat(199) + 'Z', [], notes)
   })
   store.db.exec('PRAGMA query_only=ON')
 })
@@ -121,8 +124,11 @@ test('scoped search reaches older text and filenames and leaves global search in
     ['项目.XLSX']
   )
   assert.equal(search({ query: '50%_x' }).results.length, 0)
-  for (const query of ['sha256', 'application/octet-stream', 'f'.repeat(64)])
+  for (const query of ['sha256', 'application/octet-stream', 'f'.repeat(64)]) {
     assert.equal(search({ query }).results.length, 0)
+    assert.equal(store.search(query).length, 0)
+  }
+  assert.equal(store.search('项目.xlsx').length, 2)
 })
 
 test('pages by exclusive message sequence, even when timestamps run backwards', () => {
@@ -178,4 +184,37 @@ test('sender and half-open date filters combine with browsing, file and link sea
   assert.equal(search({ tab: 'links', query: '早期' }).results.length, 1)
   assert.equal(search({ tab: 'links', query: '附件' }).results.length, 0)
   assert.equal(search({ tab: 'links', senderId: me }).results.length, 0)
+})
+
+test('global and conversation searches agree on case mappings in text and individual filenames', () => {
+  for (const query of ['résumé', 'ĭndex.TXT', 'İ.pdf', 'οσ', 'kelvin', 'İ'.repeat(199) + 'z']) {
+    const global = store.search(query)
+    const scoped = search({ conversationId: notes, query }).results
+    assert.equal(global.length, 1, query)
+    assert.deepEqual(
+      scoped.map((r) => r.id),
+      [global[0].id],
+      query
+    )
+  }
+  const matched = search({ conversationId: notes, tab: 'files', query: 'Ĭndex' })
+  assert.deepEqual(
+    matched.results[0].attachments.map((f) => f.name),
+    ['ĬNDEX.txt']
+  )
+  assert.equal(store.search('İ'.repeat(199) + 'x').length, 0)
+  assert.equal(store.search('ĬNDEX.txt、İ.PDF').length, 0)
+})
+
+test('preview marks the original characters after length-changing lowercase mappings', () => {
+  const hits = (text: string, query: string) =>
+    searchExcerpt(text, query).flatMap((p) => (typeof p === 'string' ? [] : [p.match]))
+  assert.deepEqual(hits('İ📁 Ĭndex İ ĬNDEX', 'ĭndex'), ['Ĭndex', 'ĬNDEX'])
+  assert.deepEqual(hits('İ1 i2 İ3', 'i'), ['İ', 'i', 'İ'])
+  assert.deepEqual(hits('İ1 i2 İ3', 'İ'), ['İ', 'İ'])
+  assert.deepEqual(hits('前文'.repeat(2000) + 'RÉSUMÉ'.repeat(33), 'résumé'.repeat(33)), [
+    'RÉSUMÉ'.repeat(33)
+  ])
+  assert.deepEqual(hits('a'.repeat(500), 'a'), Array(20).fill('a'))
+  assert.deepEqual(searchExcerpt('x'.repeat(139) + '📷', ''), ['x'.repeat(139) + '…'])
 })

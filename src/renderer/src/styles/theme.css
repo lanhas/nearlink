@@ -41,6 +41,7 @@
   --hover: light-dark(rgb(60 64 50 / 0.06), rgb(230 235 215 / 0.06));
   --hover-soft: light-dark(rgb(60 64 50 / 0.025), rgb(230 235 215 / 0.03));
   --pressed: light-dark(rgb(60 64 50 / 0.1), rgb(230 235 215 / 0.1));
+  --outgoing: light-dark(#deebd6, #354630);
   --selected: light-dark(#e3e7d9, #333b2c);
   --accent: light-dark(#4c5e42, #a6bb8b);
   --accent-hover: light-dark(#5d7151, #b7cb9d);

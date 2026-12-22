@@ -16,9 +16,18 @@ import { basename, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import type { DraftFile, ProfileUpdate, Snapshot } from '../shared/types'
+import {
+  canPreviewImage,
+  IMAGE_TYPES,
+  MAX_COPY_CHARS,
+  TRANSFER_BATCH,
+  type DraftFile,
+  type ProfileUpdate,
+  type Snapshot
+} from '../shared/types'
 import { conversationSearchSchema, idSchema } from '../shared/validation'
 import { mimeType } from './core/files'
+import { exportImage, localImage } from './core/media'
 import { fileMessage } from './core/tree'
 import type { LanNode } from './core/node'
 import type { UpdateController } from './updater/controller'
@@ -90,7 +99,10 @@ const fileLocation = z.discriminatedUnion('side', [
 ])
 const fileName = z.string().min(1).max(255)
 const grants = z.record(peerId, z.enum(['read', 'write'])).refine((value) => Object.keys(value).length <= 64)
+const pairRevision = z.string().regex(/^[a-f0-9]{64}$/)
+const syncDirection = z.enum(['push', 'pull'])
 const pairSchema = z.object({
+  revision: pairRevision.optional(),
   id: z.uuid().optional(),
   name: z.string().max(80),
   local: z.object({ root: z.string().max(100), path: relativePath }).optional(),
@@ -98,7 +110,7 @@ const pairSchema = z.object({
   share: z.uuid(),
   shareName: z.string().max(80),
   remotePath: relativePath,
-  direction: z.enum(['push', 'pull']),
+  direction: syncDirection,
   excludes: z.array(z.string().max(300)).max(300)
 })
 const menuSchema = z
@@ -167,6 +179,9 @@ export function wireIPC(context: IpcContext): void {
       before === undefined ? undefined : z.number().int().positive().parse(before)
     )
   )
+  handle('transfer-states', (id: string, ids: string[]) =>
+    node().transferStates(idSchema.parse(id), z.array(fileId).max(TRANSFER_BATCH).parse(ids))
+  )
   handle('preferences', async (patch: unknown) => {
     const preferences = await context.preferences().update(preferencesPatchSchema.parse(patch))
     context.preferencesChanged()
@@ -189,8 +204,9 @@ export function wireIPC(context: IpcContext): void {
     await node().send(idSchema.parse(id), z.string().max(64_000).parse(text), approved)
     for (const token of tokens) drafts.delete(token)
   })
-  handle('read', (id: string) => {
-    if (node().store.read(idSchema.parse(id))) node().changed()
+  handle('read', (id: string, through?: number) => {
+    const seq = z.number().int().positive().optional().parse(through)
+    if (node().store.read(idSchema.parse(id), seq)) node().changed()
   })
   handle('profile', (update: ProfileUpdate) => node().updateProfile(update))
   handle('avatar', async () => {
@@ -239,7 +255,7 @@ export function wireIPC(context: IpcContext): void {
     for (const token of z.array(z.uuid()).max(128).parse(tokens)) drafts.delete(token)
   })
   handle('connect', (address: string) => node().connect(z.string().max(100).parse(address)))
-  handle('copy', (text: string) => clipboard.writeText(z.string().max(100_000).parse(text)))
+  handle('copy', (text: string) => clipboard.writeText(z.string().max(MAX_COPY_CHARS).parse(text)))
   handle('open-external', async (url: string) => {
     const target = new URL(z.string().max(4096).parse(url))
     if (target.protocol !== 'http:' && target.protocol !== 'https:') throw new Error('只能打开网页链接。')
@@ -275,8 +291,10 @@ export function wireIPC(context: IpcContext): void {
     const result = window
       ? await dialog.showSaveDialog(window, options)
       : await dialog.showSaveDialog(options)
-    if (!result.canceled && result.filePath && resolve(result.filePath) !== resolve(path))
-      await copyFile(path, result.filePath)
+    if (result.canceled || !result.filePath || resolve(result.filePath) === resolve(path)) return
+    if (IMAGE_TYPES.has(file.mime)) {
+      await exportImage(file, result.filePath, (id) => node().store.transfer(id))
+    } else await copyFile(path, result.filePath)
   })
   handle('open-file', async (id: string) => {
     const path = transferPath(node().store, fileId.parse(id))
@@ -284,10 +302,19 @@ export function wireIPC(context: IpcContext): void {
     const error = await shell.openPath(path)
     if (error) throw new Error(error)
   })
-  handle('copy-image', (id: string) => {
-    const path = transferPath(node().store, fileId.parse(id))
-    const image = path ? nativeImage.createFromPath(path) : undefined
-    if (!image || image.isEmpty()) throw new Error('无法读取这张图片。')
+  handle('copy-image', async (id: string) => {
+    const file = node().store.transfer(fileId.parse(id))
+    if (
+      !file ||
+      !IMAGE_TYPES.has(file.mime) ||
+      !Number.isSafeInteger(file.size) ||
+      file.size <= 0 ||
+      file.state !== 'complete'
+    )
+      throw new Error('图片不可用。')
+    if (!canPreviewImage(file)) throw new Error('图片过大，无法复制，请使用「另存为」。')
+    const image = nativeImage.createFromBuffer(await localImage(file, (id) => node().store.transfer(id)))
+    if (image.isEmpty()) throw new Error('无法读取这张图片。')
     const png = image.toPNG()
     return clipboard.write([
       new ClipboardItem({ 'image/png': new Blob([new Uint8Array(png)], { type: 'image/png' }) })
@@ -299,13 +326,18 @@ export function wireIPC(context: IpcContext): void {
   handle('delete-message', async (messageId: string) => {
     const id = z.uuid().parse(messageId)
     const window = context.window()
+    const message = node().store.message(id)
+    if (!message) return false
+    const count = message.attachments.length
     const options = {
       type: 'warning' as const,
-      buttons: ['删除', '取消'],
+      buttons: [count ? '删除整条消息' : '删除', '取消'],
       defaultId: 1,
       cancelId: 1,
-      message: '删除这条消息？',
-      detail: '只从这台设备上删除，收到的附件也会一并删除。其他设备上的记录不受影响。'
+      message: count ? `删除整条消息及其 ${count} 个附件记录？` : '删除这条消息？',
+      detail: count
+        ? '本机将删除整条消息和全部附件记录。未被其他消息引用的接收副本也会删除，发送的原文件保留。其他设备的已有记录不受影响。'
+        : '仅删除本机的这条消息。其他设备的已有记录不受影响。'
     }
     const { response } = window
       ? await dialog.showMessageBox(window, options)
@@ -401,9 +433,12 @@ export function wireIPC(context: IpcContext): void {
     if (error) throw new Error(error)
   })
   handleFiles('files-save-pair', (pair: unknown) => jobs().savePair(pairSchema.parse(pair)))
+  handleFiles('files-set-direction', (id: string, direction: string, revision: string) =>
+    jobs().setDirection(z.uuid().parse(id), syncDirection.parse(direction), pairRevision.parse(revision))
+  )
   handleFiles('files-remove-pair', (id: string) => jobs().removePair(z.uuid().parse(id)))
-  handleFiles('files-sync', (id: string, direction: string) =>
-    jobs().sync(z.uuid().parse(id), z.enum(['push', 'pull']).parse(direction))
+  handleFiles('files-sync', (id: string, direction: string, revision?: string) =>
+    jobs().sync(z.uuid().parse(id), syncDirection.parse(direction), pairRevision.optional().parse(revision))
   )
   handleFiles('files-confirm', (id: string) => jobs().confirm(z.uuid().parse(id)))
   handleFiles('files-cancel', (id: string) => jobs().cancel(z.uuid().parse(id)))

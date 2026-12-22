@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, type CSSProperties, type ReactNode } from 'react'
+import { useLayoutEffect, useId, useRef, type CSSProperties, type ReactNode } from 'react'
 import {
   FileArchive,
   FileAudio,
@@ -115,6 +115,7 @@ export function Modal({
   subtitle,
   children,
   onClose,
+  dismissible = true,
   className = '',
   footer
 }: {
@@ -122,56 +123,97 @@ export function Modal({
   subtitle?: ReactNode
   children: ReactNode
   onClose: () => void
+  dismissible?: boolean
   className?: string
   footer?: ReactNode
 }) {
   const box = useRef<HTMLDivElement>(null)
   const heading = useId()
-  useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null
-    const first =
-      box.current?.querySelector<HTMLElement>('[autofocus],input:not([type=checkbox]),textarea') ||
-      box.current?.querySelector<HTMLElement>('.modal-body button, .modal-footer button')
-    first?.focus()
-    const handle = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        onClose()
-      }
-      if (e.key === 'Tab') {
-        const items = Array.from(
-          box.current?.querySelectorAll<HTMLElement>(
-            'button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled),[tabindex="0"]'
-          ) || []
+  // Snapshot refreshes replace inline handlers. Keep focus in the user's current field.
+  const close = useRef(onClose)
+  close.current = dismissible ? onClose : () => {}
+  // Capture before React autoFocus moves focus into the newly mounted dialog.
+  const opener = useRef(document.activeElement as HTMLElement | null)
+  useLayoutEffect(() => {
+    const dialog = box.current!
+    const previous = opener.current
+    const items = () =>
+      Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          'button, input, textarea, select, summary, a[href], [tabindex="0"]'
         )
-        const head = items[0],
-          tail = items.at(-1)
-        if (e.shiftKey && document.activeElement === head) {
-          e.preventDefault()
-          tail?.focus()
-        } else if (!e.shiftKey && document.activeElement === tail) {
-          e.preventDefault()
-          head?.focus()
-        }
+      ).filter((item) => !item.matches(':disabled') && item.tabIndex >= 0 && item.getClientRects().length)
+    const initial = () => {
+      const list = items()
+      return (
+        list.find((el) => el.matches('input:not([type=checkbox]), textarea')) ??
+        list.find((el) => !el.closest('.modal-head')) ??
+        list[0] ??
+        dialog
+      )
+    }
+    let current = initial()
+    current.focus()
+    const focus = (event: FocusEvent) => {
+      if (!(event.target instanceof HTMLElement)) return
+      if (dialog.contains(event.target)) current = event.target
+      else if (dialog.isConnected) {
+        if (!dialog.contains(current) || current.matches(':disabled')) current = initial()
+        current.focus()
       }
     }
+    const handle = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        close.current()
+      }
+      if (event.key !== 'Tab') return
+      const list = items()
+      const index = list.indexOf(document.activeElement as HTMLElement)
+      if (index < 0 || (event.shiftKey ? index === 0 : index === list.length - 1)) {
+        event.preventDefault()
+        const next = event.shiftKey ? list.at(-1) : list[0]
+        ;(next ?? dialog).focus()
+      }
+    }
+    document.addEventListener('focusin', focus)
     document.addEventListener('keydown', handle)
     return () => {
+      document.removeEventListener('focusin', focus)
       document.removeEventListener('keydown', handle)
-      previous?.focus()
+      // The workspace is still inert until React finishes this commit.
+      queueMicrotask(() => {
+        if (
+          !document.querySelector('[aria-modal="true"]') &&
+          previous?.isConnected &&
+          document.activeElement === document.body
+        )
+          previous.focus({ preventScroll: true })
+      })
     }
-  }, [onClose])
+  }, [])
+  useLayoutEffect(() => {
+    // Busy dialogs can lose their last enabled control without unmounting.
+    const dialog = box.current!
+    if (!dialog.contains(document.activeElement) || document.activeElement?.matches(':disabled'))
+      dialog.focus()
+  }, [dismissible])
   return (
     <div
       className="modal-backdrop"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose()
+        if (e.target === e.currentTarget) {
+          e.preventDefault()
+          close.current()
+        }
       }}
     >
       <div
         ref={box}
         className={'modal ' + className}
         role="dialog"
+        tabIndex={-1}
         aria-modal="true"
         aria-labelledby={heading}
       >
@@ -180,7 +222,7 @@ export function Modal({
             <h2 id={heading}>{title}</h2>
             {subtitle && <p>{subtitle}</p>}
           </div>
-          <button className="icon-button" aria-label="关闭" onClick={onClose}>
+          <button className="icon-button" aria-label="关闭" disabled={!dismissible} onClick={onClose}>
             <X size={18} />
           </button>
         </header>
@@ -224,7 +266,7 @@ export function Segmented<T extends string>({
   label
 }: {
   value: T
-  options: { value: T; label: string; icon?: ReactNode }[]
+  options: { value: T; label: string; icon?: ReactNode; disabled?: boolean }[]
   onChange: (value: T) => void
   label: string
 }) {
@@ -235,6 +277,7 @@ export function Segmented<T extends string>({
           type="button"
           role="radio"
           key={option.value}
+          disabled={option.disabled}
           aria-checked={value === option.value}
           className={value === option.value ? 'selected' : ''}
           onClick={() => onChange(option.value)}

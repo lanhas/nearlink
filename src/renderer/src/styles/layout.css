@@ -244,6 +244,14 @@
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
+.draft-label {
+  flex: none;
+  font-size: var(--text-xs);
+  color: var(--warning);
+  background: var(--warning-soft);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
 .conversation-preview {
   flex: 1;
   min-width: 0;
@@ -399,6 +407,10 @@
   color: var(--muted);
   white-space: nowrap;
 }
+.chat-identity p > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .group-symbol {
   display: grid;
   place-items: center;
@@ -515,66 +527,169 @@
   background: var(--bg);
 }
 .message-row {
-  position: relative;
   display: flex;
-  gap: 12px;
-  margin-top: 8px;
-  padding: 5px 24px 5px 20px;
+  gap: 10px;
+  margin-top: 16px;
+  padding: 1px 20px;
+}
+.message-row.mine {
+  flex-direction: row-reverse;
 }
 .message-row.grouped {
-  margin-top: 0;
-  padding-top: 1px;
-  padding-bottom: 1px;
-}
-.message-row:hover {
-  background: var(--hover-soft);
+  margin-top: 7px;
 }
 .message-row.highlight {
   background: var(--highlight);
   box-shadow: inset 3px 0 var(--warning);
 }
+.message-gutter,
+.message-meta,
+.delivery,
+.day-divider,
+.message-actions {
+  user-select: none;
+}
 .message-gutter {
-  position: relative;
   width: 36px;
   flex: none;
 }
 .hover-time {
-  position: absolute;
-  top: 3px;
-  right: 0;
+  display: block;
+  padding-top: 10px;
+  text-align: center;
   font-size: var(--text-xs);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   opacity: 0;
 }
-.message-row:hover .hover-time {
+.message-row:is(:hover, :focus-within) .hover-time {
   opacity: 1;
 }
 .message-content {
-  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
   min-width: 0;
-  max-width: 780px;
+  max-width: min(75%, 720px, calc(100% - 120px));
+}
+.mine .message-content {
+  align-items: flex-end;
 }
 .message-meta {
   display: flex;
+  max-width: 100%;
   align-items: baseline;
   gap: 8px;
-  margin-bottom: 1px;
+  margin-bottom: 4px;
+  padding: 0 2px;
+}
+.mine .message-meta {
+  flex-direction: row-reverse;
 }
 .message-meta strong {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   font-size: var(--text-md);
-  font-weight: 600;
+  font-weight: 500;
+  color: var(--sub);
 }
 .message-meta time {
   font-size: var(--text-xs);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
+.message-body {
+  position: relative;
+  max-width: 100%;
+  min-width: 0;
+}
 .message-text {
+  width: fit-content;
+  max-width: 100%;
+  padding: 8px 13px;
+  background: var(--panel);
+  border-radius: 4px 13px 13px;
+  box-shadow:
+    inset 0 0 0 1px var(--line),
+    var(--shadow-sm);
   font-size: var(--text-base);
   line-height: 1.6;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+.mine .message-text {
+  margin-left: auto;
+  background: var(--outgoing);
+  border-radius: 13px 4px 13px 13px;
+  box-shadow: var(--shadow-sm);
+}
+/* A caption or several attachments share one message boundary. */
+.message-body.bundle,
+.message-body:has(> .message-text + .message-attachments) {
+  padding: 5px;
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow:
+    inset 0 0 0 1px var(--line),
+    var(--shadow-sm);
+}
+.mine .message-body.bundle,
+.mine .message-body:has(> .message-text + .message-attachments) {
+  background: var(--outgoing);
+  box-shadow: var(--shadow-sm);
+}
+.message-body > .message-text:has(+ .message-attachments) {
+  padding: 4px 8px;
+  margin: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.message-actions {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  top: 4px;
+  left: 100%;
+  padding-left: 6px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s;
+}
+.mine .message-actions {
+  flex-direction: row-reverse;
+  left: auto;
+  right: 100%;
+  padding: 0 6px 0 0;
+}
+.message-body:is(:hover, :focus-within) .message-actions,
+.message-actions.copied {
+  opacity: 1;
+  pointer-events: auto;
+}
+.message-actions button {
+  color: var(--muted);
+}
+.message-actions [role='status'] {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--accent-text);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  pointer-events: none;
+}
+.message-actions.copied:not(:focus-within, :hover) button {
+  opacity: 0;
+}
+.message-actions:is(:focus-within, :hover) [role='status'] {
+  inset: auto 0 100%;
 }
 .message-text a {
   color: var(--accent-text);
@@ -591,7 +706,19 @@
   flex-direction: column;
   align-items: flex-start;
   gap: 8px;
-  margin: 6px 0 2px;
+  max-width: 100%;
+}
+.bundle .message-attachments {
+  gap: 4px;
+}
+.message-row.grouped:has(.message-attachments) {
+  margin-top: 12px;
+}
+.message-text + .message-attachments {
+  margin-top: 6px;
+}
+.mine .message-attachments {
+  align-items: flex-end;
 }
 .delivery {
   display: flex;
@@ -1096,6 +1223,9 @@
   overflow-wrap: anywhere;
   font-size: var(--text-md);
 }
+.record-text:has(mark) {
+  display: block;
+}
 .record-reference {
   display: flex;
   align-items: center;
@@ -1108,6 +1238,11 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.record-reference span:has(mark),
+.record-results .shared-file-text strong:has(mark) {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .record-file {
   display: flex;
@@ -1561,4 +1696,37 @@
   .sidebar-head {
     height: 50px;
   }
+}
+
+/* Device and transfer lists */
+.page-content .list-filters {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 12px 0;
+}
+.page-content .list-filters .search-field {
+  flex: 1;
+  min-width: 0;
+  height: 38px;
+  gap: 8px;
+}
+.page-content .list-filters input {
+  min-width: 0;
+  font-size: var(--text-md);
+}
+.page-content .list-filters + .tabs {
+  margin-top: 18px;
+}
+.device-grid .device-card,
+.device-grid .peer-name {
+  min-width: 0;
+}
+.device-grid .peer-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.this-device .this-device-text {
+  overflow-wrap: anywhere;
 }
