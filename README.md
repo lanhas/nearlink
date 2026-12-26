@@ -150,4 +150,4 @@ npm run icons           # 从原始 SVG 重建 PNG / ICO / ICNS 与 Linux 图标
 
 ## License
 
-[MIT](LICENSE)。原创图标和界面资产随项目开放。Nearlink 与 OpenAI/Codex 无隶属关系。
+[MIT](LICENSE)。原创图标和界面资产随项目开放。
