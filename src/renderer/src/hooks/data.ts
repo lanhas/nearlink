@@ -146,6 +146,8 @@ const PAGE = 100
 type MessageLocation = Pick<Message, 'id' | 'conversationId' | 'seq'>
 export interface ConversationView {
   id: string
+  /** Changes on explicit navigation, never on a background refresh or a prepend. */
+  position: number
   messages: Message[]
   /** Attachment state for the loaded messages; snapshot transfers are fresher when present. */
   transfers: Map<string, Transfer>
@@ -157,6 +159,7 @@ export interface ConversationView {
 }
 const blank = (id: string): ConversationView => ({
   id,
+  position: 0,
   messages: [],
   transfers: new Map(),
   hasOlder: false,
@@ -246,6 +249,7 @@ export function useConversation(id: string, onError: (error: unknown) => void) {
             opening = false
             const next: ConversationView = {
               id,
+              position: request,
               loaded: true,
               messages: page.messages,
               transfers: withTransfers(new Map(), page),

@@ -18,6 +18,8 @@ export interface TreeEntry {
   dir: boolean
   size: number
   mtime: number
+  /** File metadata change time, including edits which restore the modification time. */
+  ctime?: number
   /** A file with an execute permission bit (macOS and Linux). */
   exec?: boolean
   /** A folder that also holds items scans leave out: excluded names, links, special files. */
@@ -25,7 +27,18 @@ export interface TreeEntry {
 }
 
 /** The state an existing item must still have when it is read, replaced or removed. */
-export type Expect = { dir: true } | { dir: false; size: number; mtime: number }
+export type Expect =
+  { dir: true; mtime: number; digest: string } | { dir: false; size: number; mtime: number }
+
+/** Same snapshot on either peer, independent of scan order, share prefix and locale.
+ * The caller supplies a disposable list for sorting, never the complete scan. */
+export function directoryDigest(entries: TreeEntry[], prefixLength = 0): string {
+  entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+  const hash = createHash('sha256')
+  for (const item of entries)
+    hash.update(JSON.stringify([item.path.slice(prefixLength), item.dir, item.size, item.mtime, item.ctime]))
+  return hash.digest('hex')
+}
 /** Moves a path to the system trash. */
 export type Trash = (path: string) => Promise<void>
 export type Excluder = (path: string, name: string, dir: boolean) => boolean
@@ -69,6 +82,7 @@ export function fileMessage(error: unknown): string {
 }
 
 const LINK = '路径中包含链接，出于安全考虑已拒绝。'
+const DIRECTORY_CHANGED = '文件夹内容已变化，已跳过删除，请重新同步。'
 const RESERVED = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)(\..*)?$/i
 
 /** Why `name` cannot name a file on `platform`, or '' when it can. */
@@ -161,11 +175,12 @@ const fileEntry = (path: string, info: Stats): TreeEntry => ({
   dir: false,
   size: info.size,
   mtime: info.mtimeMs,
+  ctime: info.ctimeMs,
   ...(process.platform !== 'win32' && info.mode & 0o111 ? { exec: true } : {})
 })
 const matches = (info: Stats, expect: Expect): boolean =>
   expect.dir
-    ? info.isDirectory()
+    ? info.isDirectory() && info.mtimeMs === expect.mtime
     : info.isFile() && info.size === expect.size && info.mtimeMs === expect.mtime
 
 async function present(path: string): Promise<Stats | undefined> {
@@ -266,7 +281,12 @@ export class LocalTree {
    * Every file and folder below `path`, one batch per folder. Excluded names, links and special
    * files are left out; their folder is marked `kept` so it is never deleted as a whole.
    */
-  async *walk(path: string, exclude: Excluder, signal?: AbortSignal): AsyncGenerator<TreeEntry[]> {
+  async *walk(
+    path: string,
+    exclude: Excluder,
+    signal?: AbortSignal,
+    verifying = false
+  ): AsyncGenerator<TreeEntry[]> {
     const top = await this.folder(path)
     const pending = [{ absolute: top, relative: '', mtime: 0 }]
     while (pending.length) {
@@ -276,7 +296,7 @@ export class LocalTree {
       try {
         items = await readdir(absolute, { withFileTypes: true })
       } catch (error) {
-        if (relative && code(error) === 'ENOENT') continue
+        if (!verifying && relative && code(error) === 'ENOENT') continue
         throw new FileError(`无法读取「${relative || basename(absolute)}」：${fileMessage(error)}`, 500)
       }
       let kept = false
@@ -286,6 +306,7 @@ export class LocalTree {
           const full = join(absolute, item.name)
           const child = relative ? `${relative}/${item.name}` : item.name
           if (PARTIAL.test(item.name)) {
+            if (verifying) throw new FileError(DIRECTORY_CHANGED, 409)
             kept = true
             await this.sweep(full)
             return
@@ -299,7 +320,7 @@ export class LocalTree {
           try {
             info = await lstat(full)
           } catch (error) {
-            if (code(error) === 'ENOENT') return
+            if (!verifying && code(error) === 'ENOENT') return
             throw new FileError(`无法读取「${child}」：${fileMessage(error)}`, 500)
           }
           if (info.isDirectory()) pending.push({ absolute: full, relative: child, mtime: info.mtimeMs })
@@ -307,15 +328,17 @@ export class LocalTree {
           else kept = true
         })
       )
+      // The root itself has no entry. A newly added link or special item here must also veto removal.
+      if (verifying && kept) throw new FileError(DIRECTORY_CHANGED, 409)
       if (relative) batch.push({ path: relative, dir: true, size: 0, mtime, ...(kept ? { kept: true } : {}) })
       yield batch
     }
   }
 
   /** All of `walk`, up to the scan limit. */
-  async scan(path: string, exclude: Excluder, signal?: AbortSignal): Promise<TreeEntry[]> {
+  async scan(path: string, exclude: Excluder, signal?: AbortSignal, verifying = false): Promise<TreeEntry[]> {
     const entries: TreeEntry[] = []
-    for await (const batch of this.walk(path, exclude, signal)) {
+    for await (const batch of this.walk(path, exclude, signal, verifying)) {
       for (const entry of batch) entries.push(entry)
       if (entries.length > MAX_SCAN)
         throw new FileError('文件数量超过 30 万个，请选择更小的文件夹或添加排除规则。', 413)
@@ -347,13 +370,23 @@ export class LocalTree {
   }
 
   /** Moves an item to the trash. An item already gone counts as removed. */
-  async remove(path: string, expect?: Expect): Promise<void> {
+  async remove(path: string, expect?: Expect, signal?: AbortSignal): Promise<void> {
     if (!segments(path).length) throw new FileError('不能删除整个文件夹。')
     const target = await this.locate(path)
     const info = await present(target)
     if (!info) return
     if (info.isSymbolicLink()) throw new FileError(LINK, 403)
     if (expect && !matches(info, expect)) throw new FileError('它已在别处被修改，已跳过删除。', 409)
+    if (expect?.dir) {
+      // A directory mtime does not change when files below it are edited. Re-read only
+      // this subtree, without exclusions or cleanup, immediately before moving it.
+      const current = await this.scan(path, () => false, signal, true)
+      if (directoryDigest(current) !== expect.digest) throw new FileError(DIRECTORY_CHANGED, 409)
+      const final = await lstat(target)
+      if (info.dev !== final.dev || info.ino !== final.ino || !matches(final, expect))
+        throw new FileError(DIRECTORY_CHANGED, 409)
+    }
+    signal?.throwIfAborted()
     await this.trash(target)
   }
 
@@ -410,7 +443,8 @@ export class LocalTree {
       return null
     }
     try {
-      if (!matches(await handle.stat(), { dir: false, ...expect })) return null
+      const before = await handle.stat()
+      if (!matches(before, { dir: false, ...expect })) return null
       const hash = createHash('sha256')
       for await (const chunk of handle.createReadStream({
         highWaterMark: 256 * 1024,
@@ -418,6 +452,9 @@ export class LocalTree {
         signal
       }))
         hash.update(chunk)
+      const after = await handle.stat()
+      if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs)
+        return null
       return hash.digest('hex')
     } finally {
       await handle.close()

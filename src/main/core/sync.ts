@@ -1,9 +1,6 @@
 import type { SyncChange, SyncReview } from '../../shared/types'
 import type { Base } from './store'
-import type { Expect, TreeEntry } from './tree'
-
-/** Modification times this close count as equal: FAT disks store them in 2-second steps. */
-export const MTIME_TOLERANCE = 2000
+import { directoryDigest, type Expect, type TreeEntry } from './tree'
 
 export interface DeleteStep {
   key: string
@@ -44,7 +41,7 @@ export interface Plan {
   conflicts: number
   /** Files already equal on both sides, as [sending, receiving] entries. */
   same: Map<string, [TreeEntry, TreeEntry]>
-  /** Files of equal size but different times: equal contents make them `same`. */
+  /** Equal sizes without proof of equality from a baseline. */
   check: { key: string; source: TreeEntry; target: TreeEntry }[]
   skipped: { path: string; reason: string }[]
 }
@@ -60,6 +57,8 @@ export interface PlanInput {
   fold: boolean
   /** Keys of `check` files whose contents were compared and found identical. */
   identical?: Set<string>
+  /** Comparison failed, so the target must be left alone. */
+  unverified?: Set<string>
   /** Copy instead of mirror: delete nothing and skip items whose kind differs. */
   keep?: boolean
 }
@@ -132,13 +131,15 @@ export function plan(input: PlanInput): Plan {
     return !base || base.size !== entry.size || base[to] !== entry.mtime
   }
   const holding = new Map<string, boolean>()
-  /** A receiving folder that holds unscanned items somewhere below. */
+  /** Whole-folder removal must preserve unscanned items and ambiguous names anywhere below. */
   const holds = (key: string): boolean => {
     let value = holding.get(key)
     if (value === undefined) {
       value =
         Boolean(target.map.get(key)?.kept) ||
-        (children.get(key) ?? []).some((child) => target.map.get(child)!.dir && holds(child))
+        (children.get(key) ?? []).some(
+          (child) => unsafe.has(child) || (target.map.get(child)!.dir && holds(child))
+        )
       holding.set(key, value)
     }
     return value
@@ -154,8 +155,8 @@ export function plan(input: PlanInput): Plan {
       conflict
     })
   }
-  /** Deletes a folder, or empties it when it holds unscanned items. Returns whether it is gone. */
-  const removeDir = (key: string, entry: TreeEntry): boolean => {
+  /** A protected folder can only be emptied of its unprotected children. */
+  const removeDir = (key: string, entry: TreeEntry): void => {
     if (holds(key)) {
       for (const child of children.get(key) ?? []) {
         if (blocked(child)) continue
@@ -163,12 +164,14 @@ export function plan(input: PlanInput): Plan {
         if (item.dir) removeDir(child, item)
         else removeFile(child, item)
       }
-      return false
+      return
     }
     let conflict = false
+    const descendants: TreeEntry[] = []
     const visit = (parent: string): void => {
       for (const child of children.get(parent) ?? []) {
         const item = target.map.get(child)!
+        descendants.push(item)
         if (item.dir) visit(child)
         else if (changed(child, item)) {
           conflict = true
@@ -177,8 +180,13 @@ export function plan(input: PlanInput): Plan {
       }
     }
     visit(key)
-    result.deletes.push({ key, path: entry.path, dir: true, expect: { dir: true }, conflict })
-    return true
+    result.deletes.push({
+      key,
+      path: entry.path,
+      dir: true,
+      expect: { dir: true, mtime: entry.mtime, digest: directoryDigest(descendants, entry.path.length + 1) },
+      conflict
+    })
   }
 
   for (const [key, entry] of target.map) {
@@ -201,13 +209,13 @@ export function plan(input: PlanInput): Plan {
         reason: entry.dir ? '目标位置已有同名文件夹，已跳过。' : '目标位置已有同名文件，已跳过。'
       })
     } else if (!entry.dir) removeFile(key, entry)
-    else if (!removeDir(key, entry)) {
+    else if (holds(key)) {
       stuck.add(key)
       result.skipped.push({
         path: match.path,
-        reason: '目标位置的同名文件夹里有被排除的内容，无法替换为文件。'
+        reason: '目标位置的同名文件夹里有被排除或名称冲突的内容，无法替换为文件。'
       })
-    }
+    } else removeDir(key, entry)
   }
 
   const paths = new Map<string, string>()
@@ -236,11 +244,12 @@ export function plan(input: PlanInput): Plan {
       const base = baseline?.get(key)
       const sourceKept = base !== undefined && base.size === entry.size && base[from] === entry.mtime
       const targetKept = base !== undefined && base.size === existing.size && base[to] === existing.mtime
-      // After a sync each side is compared with what it had then; before, times may differ slightly.
-      const equal = base
-        ? sourceKept && targetKept
-        : entry.size === existing.size && Math.abs(entry.mtime - existing.mtime) <= MTIME_TOLERANCE
-      if (equal || input.identical?.has(key)) {
+      if (input.unverified?.has(key)) {
+        result.skipped.push({ path: entry.path, reason: '文件已变化或无法核对内容，已跳过。' })
+        continue
+      }
+      // A matching timestamp alone is not proof, including on disks with coarse time resolution.
+      if ((sourceKept && targetKept) || input.identical?.has(key)) {
         result.same.set(key, [entry, existing])
         continue
       }
@@ -315,7 +324,7 @@ export function review(plan: Plan): SyncReview {
 
 /** Deleting and creating on the receiving side; copies are done by the caller. */
 export interface TargetSide {
-  remove(path: string, expect?: Expect): Promise<void>
+  remove(path: string, expect?: Expect, signal?: AbortSignal): Promise<void>
   mkdir(path: string): Promise<void>
 }
 export type Copier = (
@@ -380,7 +389,7 @@ export async function execute(
     }
   }
   for (const step of plan.deletes)
-    if (await attempt('delete', step.path, step, () => target.remove(step.path, step.expect)))
+    if (await attempt('delete', step.path, step, () => target.remove(step.path, step.expect, signal)))
       outcome.deleted.push(step)
   for (const step of plan.mkdirs)
     if (await attempt('mkdir', step.path, step, () => target.mkdir(step.path))) outcome.created.push(step)

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { createHash, generateKeyPairSync, sign } from 'node:crypto'
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -67,9 +67,10 @@ async function fixture() {
     ) as UpdateManifest['artifacts']
   }
   const operations: string[] = []
-  const make = (currentVersion = '0.1.2', fetcher: typeof fetch = fetch) =>
+  const make = (currentVersion = '0.1.2', fetcher: typeof fetch = fetch, startupJob?: string) =>
     new UpdateController({
       currentVersion,
+      startupJob,
       target: 'mac-arm64',
       publicKey: publicPem,
       directory,
@@ -151,6 +152,7 @@ test('check/download deduplicate; verified update cache survives restart; closes
     const upgraded = f.make('0.1.10')
     await upgraded.restore()
     assert.equal(upgraded.snapshot().downloaded, false)
+    assert.deepEqual(await readdir(f.directory), [], 'Manual upgrade releases the superseded download')
     await upgraded.check()
     assert.equal(upgraded.snapshot().status, 'latest')
   } finally {
@@ -187,6 +189,7 @@ test('invalid update metadata and corrupt payload never reach installer; retry c
     await controller.install()
     assert.equal(controller.snapshot().downloaded, false)
     assert.deepEqual(f.operations, [], 'Recheck payload immediately before any installer/helper')
+    assert.deepEqual(await readdir(f.directory), [], 'Corrupt cached download is discarded')
     await controller.download()
     assert.equal(controller.snapshot().status, 'ready')
   } finally {
@@ -209,8 +212,102 @@ test('checking again can replace a cached update with a newer fixed release', as
     assert.equal(controller.snapshot().status, 'available')
     assert.equal(controller.snapshot().downloaded, false)
     assert.equal(controller.snapshot().latestVersion, '0.1.11')
+    assert.deepEqual(await readdir(f.directory), [], 'The superseded package no longer consumes disk space')
     await controller.download()
     assert.equal(controller.snapshot().status, 'ready')
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('only the matching update candidate reports health, once, after the renderer is ready', async () => {
+  const f = await fixture()
+  try {
+    const current = f.make()
+    await current.check()
+    await current.download()
+    const pending = join(f.directory, 'pending.json')
+    const { id } = JSON.parse(await readFile(pending, 'utf8'))
+    const directory = join(f.directory, id)
+    const marker = join(directory, 'healthy.json')
+    await writeFile(join(directory, 'job.json'), JSON.stringify({ id, version: f.manifest.version }))
+    await current.rendererReady('ordinary-launch')
+    await f.make('0.1.2', fetch, id).rendererReady('wrong-version')
+    const candidate = f.make(f.manifest.version, fetch, id)
+    await candidate.restore()
+    assert.equal(candidate.snapshot().downloaded, false)
+    await assert.rejects(readFile(marker), { code: 'ENOENT' })
+    // Until the candidate reports ready, the old version must still be able to retry after rollback.
+    const fallback = f.make()
+    await fallback.restore()
+    assert.equal(fallback.snapshot().status, 'ready')
+    assert.equal(f.downloads(), 1)
+    await Promise.all([candidate.rendererReady('first'), candidate.rendererReady('duplicate')])
+    await candidate.rendererReady('reload')
+    assert.deepEqual(JSON.parse(await readFile(marker, 'utf8')), {
+      version: f.manifest.version,
+      profileId: 'first',
+      pid: process.pid
+    })
+    assert.deepEqual(await readFile(join(directory, UPDATE_FILES['mac-arm64'])), f.payload)
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('startup reclaims abandoned packages and partials while preserving the active update and logs', async () => {
+  const f = await fixture()
+  try {
+    const current = f.make()
+    await current.check()
+    await current.download()
+    const orphan = async (name: string) => {
+      const dir = join(f.directory, randomUUID())
+      await mkdir(dir)
+      await writeFile(join(dir, name), 'cached')
+      return dir
+    }
+    const setup = UPDATE_FILES['win-x64']
+    const partial = await orphan(setup + '.part')
+    await writeFile(join(partial, 'update.json'), '{}')
+    await writeFile(join(partial, 'update.json.sig'), '')
+    const old = await orphan(UPDATE_FILES['linux-x64-appimage'])
+    const active = await orphan(setup)
+    await writeFile(join(active, 'job.json'), '{}')
+    const finished = await orphan(setup)
+    await writeFile(join(finished, 'job.json'), '{}')
+    await writeFile(join(finished, 'result.json'), '{"status":"complete"}')
+    await writeFile(join(finished, 'helper.log'), 'keep')
+    const interrupted = await orphan(setup)
+    await writeFile(join(interrupted, 'job.json'), '{}')
+    await utimes(join(interrupted, 'job.json'), 0, 0)
+    const unrelated = join(f.directory, 'user-files')
+    await mkdir(unrelated)
+    await writeFile(join(unrelated, setup), 'keep')
+    await symlink(unrelated, join(f.directory, randomUUID()), 'junction')
+    const restored = f.make()
+    await restored.restore()
+    assert.equal(restored.snapshot().status, 'ready')
+    for (const path of [old, partial]) await assert.rejects(readdir(path), { code: 'ENOENT' })
+    assert.equal(await readFile(join(unrelated, setup), 'utf8'), 'keep')
+    assert.equal(await readFile(join(active, setup), 'utf8'), 'cached')
+    assert.deepEqual((await readdir(finished)).sort(), ['helper.log', 'job.json', 'result.json'])
+    assert.deepEqual(await readdir(interrupted), ['job.json'])
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('an interrupted first download has no pending pointer and is reclaimed on restart', async () => {
+  const f = await fixture()
+  try {
+    const directory = join(f.directory, randomUUID())
+    await mkdir(directory)
+    await writeFile(join(directory, UPDATE_FILES['mac-arm64'] + '.part'), 'partial')
+    const restored = f.make()
+    await restored.restore()
+    assert.equal(restored.snapshot().status, 'idle')
+    assert.deepEqual(await readdir(f.directory), [])
   } finally {
     await f.cleanup()
   }

@@ -3,6 +3,7 @@ import { chromium, expect } from '@playwright/test'
 import { join } from 'node:path'
 import { checkLoadedTransfers } from './ui-history'
 import { checkPreview } from './ui-preview'
+import { checkCurrentNotification, checkPendingSend } from './ui-drafts'
 import {
   checkOpeningAndDrag,
   checkShareReturn,
@@ -695,6 +696,8 @@ try {
   await expect.poll(countReads).toBeGreaterThan(beforeDrawer)
   expect(await page.evaluate(() => window.mockReads.at(-1))).toEqual({ id: 'chat', through: 8 })
   await checkOpeningAndDrag(page)
+  await checkPendingSend(page)
+  await checkCurrentNotification(page)
   await checkPreview(page)
   await checkLoadedTransfers(page)
   await nav('设备')

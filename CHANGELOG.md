@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.2 — 2026-12-27
+
+- Match delivery acknowledgements to the event and recipient. Withdraw unsent messages immediately, and let direct messages through while a group waits for its invitation.
+- Compare equal-sized files without a verified baseline by content. Recheck folders before moving them to the trash and protect nested case or Unicode name conflicts. Upgrade both devices for checked folder removal.
+- Keep each draft's sending state across navigation, preserve late attachments, and release attachment slots when a batch fails. Open the latest messages when following a notification from a search result.
+- Retry cancelled downloads even when all receive slots are busy. Verify regular files as well as images before replacing a Save As destination.
+- Report a successful update after the conversation loads. Reclaim obsolete and interrupted downloads while keeping the current update and its logs.
+
 ## 0.3.1 — 2026-12-22
 
 - Search within a conversation by text, file name, sender or date and jump back to the matching message. Browse files, images, videos and links from the conversation sidebar.

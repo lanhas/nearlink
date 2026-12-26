@@ -44,10 +44,17 @@ export default function App() {
   const [drafts, setDrafts] = useState<Record<string, Draft>>({})
   const [dragging, setDragging] = useState(false)
   const draftsRef = useRef(drafts)
-  draftsRef.current = drafts
   const dragDepth = useRef(0)
   const migrated = useRef(false)
   const history = useConversation(selected, fail)
+  // Only a committed view with a snapshot and a loaded conversation is ready for update rollback checks.
+  const ready = Boolean(snapshot && history.view.loaded)
+  const reportedReady = useRef(false)
+  useEffect(() => {
+    if (!ready || reportedReady.current) return
+    reportedReady.current = true
+    void api.rendererReady?.().catch(() => {})
+  }, [ready])
   const close = useCallback(() => setPanel(null), [])
 
   useEffect(() => {
@@ -80,10 +87,13 @@ export default function App() {
     setPendingRoute(undefined)
     if ('panel' in pendingRoute) setPanel(pendingRoute.panel)
     else {
+      // A notification always opens the latest page, even from a pinned search result.
+      if (pendingRoute.id === selected) void history.backToLatest()
+      if (matchMedia('(max-width: 1180px)').matches) setDetails(null)
       setSelected(pendingRoute.id)
       setView('chat')
     }
-  }, [pendingRoute, modalOpen, fileDialogOpen])
+  }, [pendingRoute, modalOpen, fileDialogOpen, selected, history.backToLatest])
   useEffect(() => {
     if (!modalOpen && !pendingRoute) return
     dragDepth.current = 0
@@ -111,25 +121,48 @@ export default function App() {
     return () => window.removeEventListener('keydown', handler)
   }, [])
 
-  const setDraft = useCallback(
-    (id: string, patch: Partial<Draft>) =>
-      setDrafts((d) => ({ ...d, [id]: { ...(d[id] ?? EMPTY_DRAFT), ...patch } })),
-    []
+  // A send can outlive ChatView. Reserve its draft synchronously, per conversation.
+  const setDraft = useCallback((id: string, patch: Partial<Draft>) => {
+    const all = draftsRef.current
+    draftsRef.current = { ...all, [id]: { ...(all[id] ?? EMPTY_DRAFT), ...patch } }
+    setDrafts(draftsRef.current)
+  }, [])
+  const sendDraft = useCallback(
+    async (id: string) => {
+      const draft = draftsRef.current[id]
+      if (!draft || draft.sending || (!draft.text.trim() && !draft.files.length)) return false
+      setDraft(id, { sending: true })
+      const tokens = draft.files.map((f) => f.token)
+      try {
+        await api.send(id, draft.text, tokens)
+        // A previous file picker, drop or paste may have resolved while hashing.
+        const current = draftsRef.current[id]
+        setDraft(id, {
+          sending: false,
+          text: current.text === draft.text ? '' : current.text,
+          files: current.files.filter((file) => !tokens.includes(file.token))
+        })
+        return true
+      } catch (error) {
+        setDraft(id, { sending: false })
+        fail(error)
+        return false
+      }
+    },
+    [setDraft, fail]
   )
   const addFiles = useCallback(
     (id: string, files: DraftFile[]) => {
       if (!files.length) return
-      if ((draftsRef.current[id] ?? EMPTY_DRAFT).files.length + files.length > MAX_ATTACHMENTS) {
+      const current = draftsRef.current[id] ?? EMPTY_DRAFT
+      if (current.files.length + files.length > MAX_ATTACHMENTS) {
         void api.discardFiles(files.map((f) => f.token))
         show(`每条消息最多添加 ${MAX_ATTACHMENTS} 个附件。`, 'error')
         return
       }
-      setDrafts((d) => {
-        const current = d[id] ?? EMPTY_DRAFT
-        return { ...d, [id]: { ...current, files: [...current.files, ...files] } }
-      })
+      setDraft(id, { files: [...current.files, ...files] })
     },
-    [show]
+    [show, setDraft]
   )
   const action = useCallback(
     (name: FileAction, id: string) => {
@@ -177,7 +210,8 @@ export default function App() {
     )
   const conversation = snapshot.conversations.find((c) => c.id === selected)
   const chatVisible = !modalOpen && !pendingRoute
-  const droppable = view === 'chat' && Boolean(conversation) && chatVisible
+  const chatOpen = view === 'chat' && Boolean(conversation) && chatVisible
+  const droppable = chatOpen && !drafts[selected]?.sending
 
   return (
     <div
@@ -203,11 +237,15 @@ export default function App() {
         dragDepth.current = 0
         setDragging(false)
         const id = selected
-        if (droppable && e.dataTransfer.files.length)
-          void api
-            .dropFiles(Array.from(e.dataTransfer.files))
-            .then((files) => addFiles(id, files))
-            .catch(fail)
+        if (!chatOpen || !e.dataTransfer.files.length) return
+        if (draftsRef.current[id]?.sending) {
+          show('正在发送，请稍后添加附件。')
+          return
+        }
+        void api
+          .dropFiles(Array.from(e.dataTransfer.files))
+          .then((files) => addFiles(id, files))
+          .catch(fail)
       }}
     >
       {api.platform !== 'linux' && (
@@ -246,6 +284,7 @@ export default function App() {
         )}
         {view === 'chat' && conversation && (
           <ChatView
+            key={conversation.id}
             snapshot={snapshot}
             conversation={conversation}
             history={history}
@@ -253,6 +292,7 @@ export default function App() {
             forward={setForwarding}
             draft={drafts[conversation.id] ?? EMPTY_DRAFT}
             setDraft={setDraft}
+            sendDraft={sendDraft}
             addFiles={addFiles}
             details={details}
             setDetails={setDetails}

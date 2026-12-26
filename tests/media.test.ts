@@ -5,8 +5,8 @@ import { mkdtemp, open, readdir, readFile, rename, rm, writeFile } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { CHUNK_SIZE, SourceChanged, hashFile, saveVerifiedImage } from '../src/main/core/files'
-import { exportImage, localImage, mediaResponse, stopImageExports } from '../src/main/core/media'
+import { CHUNK_SIZE, SourceChanged, hashFile, saveVerifiedAttachment } from '../src/main/core/files'
+import { exportAttachment, localImage, mediaResponse, stopAttachmentExports } from '../src/main/core/media'
 import { MAX_PREVIEW_BYTES, type Transfer } from '../src/shared/types'
 
 // One pixel GIFs. Only the red component in the palette differs.
@@ -152,17 +152,17 @@ test('oversized image export stages only confirmed bytes and leaves the old dest
   }
   await recolor(255)
   await assert.rejects(
-    saveVerifiedImage(path, dest, file, () => true),
+    saveVerifiedAttachment(path, dest, file, () => true),
     SourceChanged
   )
   assert.equal(await readFile(dest, 'utf8'), 'keep')
   await recolor(0)
   await assert.rejects(
-    saveVerifiedImage(path, dest, file, () => false),
+    saveVerifiedAttachment(path, dest, file, () => false),
     SourceChanged
   )
   assert.equal(await readFile(dest, 'utf8'), 'keep')
-  await saveVerifiedImage(path, dest, file, () => {
+  await saveVerifiedAttachment(path, dest, file, () => {
     writeFileSync(path, replacement)
     return true
   })
@@ -176,7 +176,7 @@ test('interrupted staging and failed publication leave no temporary copy', async
   await writeFile(destination, 'original destination')
   const controller = new AbortController()
   await assert.rejects(
-    saveVerifiedImage(
+    saveVerifiedAttachment(
       path,
       destination,
       file,
@@ -189,7 +189,7 @@ test('interrupted staging and failed publication leave no temporary copy', async
     { name: 'AbortError' }
   )
   assert.equal(await readFile(destination, 'utf8'), 'original destination')
-  await assert.rejects(saveVerifiedImage(path, join(path, '..'), file, () => true))
+  await assert.rejects(saveVerifiedAttachment(path, join(path, '..'), file, () => true))
   assert.deepEqual((await readdir(join(path, '..'))).sort(), ['test.gif', 'test.gif.saved'])
 })
 
@@ -203,9 +203,11 @@ test('large image saves are bounded and shutdown waits for staging cleanup', asy
     await h.close()
   }
   file.sha256 = await hashFile(path)
-  const tasks = [1, 2].map((i) => assert.rejects(exportImage(file, path + i, lookup), { name: 'AbortError' }))
-  await assert.rejects(exportImage(file, path + '3', lookup), /正在另存/)
-  await stopImageExports()
+  const tasks = [1, 2].map((i) =>
+    assert.rejects(exportAttachment(file, path + i, lookup), { name: 'AbortError' })
+  )
+  await assert.rejects(exportAttachment(file, path + '3', lookup), /正在另存/)
+  await stopAttachmentExports()
   await Promise.all(tasks)
   assert.deepEqual(await readdir(join(path, '..')), ['test.gif'])
 })

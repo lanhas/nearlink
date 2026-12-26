@@ -57,6 +57,8 @@ interface Waiting {
   resolve: () => void
   reject: (error: unknown) => void
 }
+/** A peer rejected one event. The connection can still carry other conversations. */
+class EventRejected extends Error {}
 export interface NodeOptions {
   dataDir: string
   name?: string
@@ -369,8 +371,11 @@ export class LanNode extends EventEmitter implements Transport {
   ): Promise<{ data: unknown; peerId: string }> {
     const { response, peerId } = await this.request({ host, port, path, method: 'POST', payload, expectedId })
     const data = await jsonBody(response)
-    if (response.statusCode !== 200)
-      throw new Error((data as { error?: string }).error || `对方返回 ${response.statusCode}`)
+    if (response.statusCode !== 200) {
+      const message = (data as { error?: string }).error || `对方返回 ${response.statusCode}`
+      if (path === '/v1/events' && response.statusCode === 400) throw new EventRejected(message)
+      throw new Error(message)
+    }
     return { data, peerId }
   }
 
@@ -691,15 +696,22 @@ export class LanNode extends EventEmitter implements Transport {
     if (!peer) return
     this.flushing.add(peerId)
     try {
-      let pending = this.store.pending(peerId)
-      while (pending.length && !this.stopping) {
-        for (const delivery of pending) {
-          await this.requestJSON(peer.host, peer.port, '/v1/events', delivery.event, peerId)
-          if (this.stopping) return
-          this.store.delivered(delivery.rowid)
-          this.changed()
+      const deferred = new Set<string>()
+      while (!this.stopping) {
+        const event = this.store.nextPending(peerId, deferred)
+        if (!event) break
+        try {
+          await this.requestJSON(peer.host, peer.port, '/v1/events', event, peerId)
+        } catch (error) {
+          // A group invitation from another device may not have arrived yet.
+          // Preserve order within that conversation and retry it on the next hello.
+          if (!(error instanceof EventRejected)) throw error
+          deferred.add(event.conversation.id)
+          continue
         }
-        pending = this.store.pending(peerId)
+        if (this.stopping) return
+        this.store.delivered(peerId, event.id)
+        this.changed()
       }
     } catch {
       /* Persistent outbox retries after the next successful hello. */
@@ -733,6 +745,9 @@ export class LanNode extends EventEmitter implements Transport {
     if (!file || file.direction !== 'receive') throw new Error('未找到待接收文件。')
     if (file.state === 'complete') return Promise.resolve()
     this.autoImages.delete(id)
+    if (file.state === 'cancelled') {
+      this.store.updateTransfer(id, { state: 'offered', progress: 0, error: '' })
+    }
     if (this.active.size < MAX_ACTIVE_RECEIVES) return this.startDownload(file)
     let resolve!: Waiting['resolve'], reject!: Waiting['reject']
     const promise = new Promise<void>((done, fail) => {

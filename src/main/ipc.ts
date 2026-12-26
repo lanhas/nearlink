@@ -11,7 +11,7 @@ import {
   type IpcMainInvokeEvent,
   type MenuItemConstructorOptions
 } from 'electron'
-import { copyFile, mkdir, stat, writeFile } from 'node:fs/promises'
+import { mkdir, stat, writeFile } from 'node:fs/promises'
 import { basename, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
@@ -27,7 +27,7 @@ import {
 } from '../shared/types'
 import { conversationSearchSchema, idSchema } from '../shared/validation'
 import { mimeType } from './core/files'
-import { exportImage, localImage } from './core/media'
+import { exportAttachment, localImage } from './core/media'
 import { fileMessage } from './core/tree'
 import type { LanNode } from './core/node'
 import type { UpdateController } from './updater/controller'
@@ -126,6 +126,7 @@ export function wireIPC(context: IpcContext): void {
   // Capability tokens for files the user picked, dropped or pasted. The renderer never
   // supplies a path to the send handler.
   const drafts = new Map<string, string>()
+  const sending = new Set<string>()
   const trusted = (event: IpcMainInvokeEvent): void => {
     const window = context.window()
     if (!window || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)
@@ -151,15 +152,16 @@ export function wireIPC(context: IpcContext): void {
       }
     })
   const registerFiles = async (paths: string[]): Promise<DraftFile[]> => {
-    if (paths.length > 32 || drafts.size + paths.length > 128) throw new Error('一次最多添加 32 个文件。')
+    if (paths.length > 32) throw new Error('一次最多添加 32 个文件。')
     const result: DraftFile[] = []
     for (const path of paths) {
       const info = await stat(path)
       if (!info.isFile()) throw new Error('请将文件夹压缩后发送。')
-      const token = randomUUID()
-      drafts.set(token, path)
-      result.push({ token, name: basename(path), size: info.size, mime: mimeType(path) })
+      result.push({ token: randomUUID(), name: basename(path), size: info.size, mime: mimeType(path) })
     }
+    // Recheck capacity after the last await, then publish the entire batch in one turn.
+    if (drafts.size + paths.length > 128) throw new Error('草稿中的附件过多，请先发送或移除一些附件。')
+    for (const [index, file] of result.entries()) drafts.set(file.token, paths[index])
     return result
   }
   const node = context.node
@@ -170,6 +172,7 @@ export function wireIPC(context: IpcContext): void {
   handle('update-download', () => context.updater().download())
   handle('update-cancel', () => context.updater().cancel())
   handle('update-install', () => context.updater().install())
+  handle('update-renderer-ready', () => context.updater().rendererReady(node().profile.id))
   handle('open-releases', () => shell.openExternal(`${RELEASE_BASE}/latest`))
 
   handle('snapshot', () => context.snapshot())
@@ -192,17 +195,21 @@ export function wireIPC(context: IpcContext): void {
     node().createGroup(title, z.array(idSchema).max(63).parse(ids))
   )
   handle('send', async (id: string, text: string, tokens: string[]) => {
-    const approved = z
-      .array(z.uuid())
-      .max(32)
-      .parse(tokens)
-      .map((token) => {
-        const path = drafts.get(token)
-        if (!path) throw new Error('附件已失效，请重新选择。')
-        return path
-      })
-    await node().send(idSchema.parse(id), z.string().max(64_000).parse(text), approved)
-    for (const token of tokens) drafts.delete(token)
+    const ids = z.array(z.uuid()).max(32).parse(tokens)
+    if (new Set(ids).size !== ids.length) throw new Error('附件重复，请重新选择。')
+    const approved = ids.map((token) => {
+      if (sending.has(token)) throw new Error('附件正在发送，请勿重复发送。')
+      const path = drafts.get(token)
+      if (!path) throw new Error('附件已失效，请重新选择。')
+      return path
+    })
+    for (const token of ids) sending.add(token)
+    try {
+      await node().send(idSchema.parse(id), z.string().max(64_000).parse(text), approved)
+      for (const token of ids) drafts.delete(token)
+    } finally {
+      for (const token of ids) sending.delete(token)
+    }
   })
   handle('read', (id: string, through?: number) => {
     const seq = z.number().int().positive().optional().parse(through)
@@ -292,9 +299,7 @@ export function wireIPC(context: IpcContext): void {
       ? await dialog.showSaveDialog(window, options)
       : await dialog.showSaveDialog(options)
     if (result.canceled || !result.filePath || resolve(result.filePath) === resolve(path)) return
-    if (IMAGE_TYPES.has(file.mime)) {
-      await exportImage(file, result.filePath, (id) => node().store.transfer(id))
-    } else await copyFile(path, result.filePath)
+    await exportAttachment(file, result.filePath, (id) => node().store.transfer(id))
   })
   handle('open-file', async (id: string) => {
     const path = transferPath(node().store, fileId.parse(id))

@@ -154,6 +154,38 @@ test('two devices can create a named group for a shared topic', async () => {
   assert.equal(a.store.conversation(id)?.members.length, 2)
 })
 
+test('a delayed group invite does not block private mail or reorder the group backlog', async () => {
+  await b.connect(`127.0.0.1:${c.port}`)
+  const conversation = {
+    id: 'group:' + randomUUID(),
+    kind: 'group' as const,
+    title: '分批邀请',
+    members: [a.profile.id, b.profile.id, c.profile.id].sort(),
+    createdBy: a.profile.id,
+    createdAt: Date.now()
+  }
+  a.store.addConversation(conversation)
+  const invite = { type: 'conversation', id: randomUUID(), conversation }
+  assert.equal((await raw(a, b, '/v1/events', invite)).status, 200)
+  const chat = b.direct(c.profile.id)
+  await b.send(conversation.id, 'group one')
+  await b.send(conversation.id, 'group two')
+  await b.send(chat, 'private')
+  await eventually(() => c.store.messages(chat).at(-1)?.text === 'private', 'private mail delivered')
+  assert.equal(c.store.conversation(conversation.id), undefined)
+  assert.ok(b.store.messages(conversation.id).every((m) => m.delivery === 'pending'))
+  assert.equal((await raw(a, c, '/v1/events', invite)).status, 200)
+  await b.connect(`127.0.0.1:${c.port}`)
+  await eventually(
+    () => b.store.messages(conversation.id).every((m) => m.delivery === 'sent'),
+    'group members acknowledged both messages'
+  )
+  assert.deepEqual(
+    c.store.messages(conversation.id).map((m) => m.text),
+    ['group one', 'group two']
+  )
+})
+
 test('offline outbox and device identity survive a full restart', async () => {
   const id = b.profile.id
   await b.stop()
@@ -282,6 +314,10 @@ test('receive requests beyond the slot limit wait in order and can be withdrawn'
   }
   await eventually(() => names.every((name) => b.store.transfers().some((f) => f.name === name)), 'offers')
   const ids = names.map((name) => b.store.transfers().find((f) => f.name === name)!.id)
+  // An explicit retry of a cancelled file must also run when all slots are busy.
+  const retry = ids[MAX_ACTIVE_RECEIVES]
+  await b.cancelFile(retry)
+  assert.equal(b.store.transfer(retry)?.state, 'cancelled')
   const downloads = ids.map((id) => b.requestFile(id))
   const queued = () =>
     b
@@ -295,6 +331,8 @@ test('receive requests beyond the slot limit wait in order and can be withdrawn'
   assert.equal(b.store.transfer(ids.at(-1)!)?.state, 'offered')
   assert.deepEqual(queued(), [ids[MAX_ACTIVE_RECEIVES]])
   await Promise.all(downloads)
+  assert.equal(b.store.transfer(retry)?.state, 'complete')
+  assert.equal(await hashFile(b.store.transfer(retry)!.localPath), b.store.transfer(retry)!.sha256)
   for (const id of ids.slice(0, -1)) assert.equal(b.store.transfer(id)?.state, 'complete')
   await b.requestFile(ids.at(-1)!)
   assert.equal(b.store.transfer(ids.at(-1)!)?.state, 'complete')

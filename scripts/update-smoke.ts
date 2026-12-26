@@ -227,6 +227,10 @@ async function runCase(
       }
     }, 150_000)
     assert.equal(result.status, rollback ? 'failed' : 'complete')
+    if (rollback) {
+      await assert.rejects(readFile(join(jobDirectory, 'healthy.json')), { code: 'ENOENT' })
+      assert.equal(JSON.parse(await readFile(join(data, 'updates/pending.json'), 'utf8')).id, pending.id)
+    }
     if (result.pid) pid = result.pid
     else {
       const health = JSON.parse(await readFile(join(jobDirectory, 'healthy.json'), 'utf8')) as {
@@ -249,6 +253,10 @@ async function runCase(
     const after = await page.evaluate(() => window.nearlink.snapshot())
     assert.equal(after.version, rollback ? version : nextVersion)
     assert.equal(after.profile.id, before.profile.id)
+    if (rollback) {
+      const update = await page.evaluate(() => window.nearlink.updateState())
+      assert.equal(update.downloaded, true, 'Rollback keeps the verified package available for retry')
+    }
     const notes = after.conversations.find((conversation) => conversation.kind === 'self')!
     const { messages } = await page.evaluate((id) => window.nearlink.history(id), notes.id)
     assert(

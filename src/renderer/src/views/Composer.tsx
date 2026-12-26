@@ -8,6 +8,7 @@ import { FileIcon, fileKind, Loading } from '../components/ui'
 export interface Draft {
   text: string
   files: DraftFile[]
+  sending?: boolean
 }
 export const EMPTY_DRAFT: Draft = { text: '', files: [] }
 const MAX_HEIGHT = 220

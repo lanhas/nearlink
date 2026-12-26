@@ -20,7 +20,7 @@ import { Readable } from 'node:stream'
 import { tmpdir } from 'node:os'
 import { basename, join, relative } from 'node:path'
 import { LanNode } from '../src/main/core/node'
-import { remoteShares } from '../src/main/core/remote'
+import { RemoteTree, remoteShares } from '../src/main/core/remote'
 import { plan, needsReview } from '../src/main/core/sync'
 import {
   DEFAULT_EXCLUDES,
@@ -248,7 +248,7 @@ test('the plan mirrors files, keeps excluded content and asks before losing chan
     folder('kind'),
     entry('kind/z.txt')
   ]
-  const first = plan({ source, target, from: 'local', fold: false })
+  const first = plan({ source, target, from: 'local', fold: false, identical: new Set(['same.txt']) })
   assert.equal(first.first, true)
   assert.deepEqual([...first.same.keys()], ['same.txt'])
   assert.deepEqual(first.deletes.map((d) => d.path).sort(), ['gone.txt', 'kind', 'mixed/y.txt', 'old'])
@@ -333,7 +333,53 @@ test('names differing only in case are matched on case-insensitive disks and nev
     from: 'local',
     fold: false
   })
-  assert.equal(nfd.same.size, 1)
+  assert.equal(nfd.check.length, 1)
+  assert.equal(nfd.check[0].target.path, 'caf\u00e9.txt')
+})
+
+test('equal sizes need verified contents even at identical times for new and manually copied files', () => {
+  for (const mtime of [1000, 1999, 3000]) {
+    const input = {
+      source: [entry('x')],
+      target: [entry('x', 1, mtime)],
+      from: 'local' as const,
+      fold: false
+    }
+    for (const variant of [input, { ...input, keep: true }, { ...input, baseline: new Map() }]) {
+      assert.equal(plan(variant).check.length, 1)
+      const different = plan({ ...variant, identical: new Set() })
+      assert.equal(different.copies[0].backup, true)
+      assert.equal(needsReview(different), true)
+      const unknown = plan({ ...variant, identical: new Set(), unverified: new Set(['x']) })
+      assert.equal(unknown.skipped.length, 1)
+      assert.equal(unknown.copies.length + unknown.same.size, 0)
+    }
+  }
+})
+
+test('ambiguous names prevent deleting their ancestors or replacing them with files', () => {
+  for (const [aName, bName, fold] of [
+    ['A', 'a', true],
+    ['caf\u00e9', 'cafe\u0301', false]
+  ] as const) {
+    for (const item of [folder, entry]) {
+      const target = [
+        folder('old'),
+        folder('old/sub'),
+        item('old/sub/' + aName),
+        item('old/sub/' + bName),
+        entry('old/sub/clean.txt'),
+        entry('old/other.txt')
+      ]
+      const input = { target, fold, from: 'local' as const, baseline: new Map() }
+      const deletion = plan({ ...input, source: [] })
+      assert.equal(deletion.skipped.length, 1)
+      assert.deepEqual(deletion.deletes.map((d) => d.path).sort(), ['old/other.txt', 'old/sub/clean.txt'])
+      const replacement = plan({ ...input, source: [entry('old')] })
+      assert.equal(replacement.skipped.length, 2)
+      assert.equal(replacement.deletes.length + replacement.copies.length, 0)
+    }
+  }
 })
 
 test('shared folders are private to the devices granted them', async () => {
@@ -555,6 +601,129 @@ test('a sync can be cancelled while copying and leaves no partial files', async 
   await new Promise((resolve) => setTimeout(resolve, 300))
   assert.deepEqual(await readdir(join(shared, 'cancel-target')), [])
   a.jobs.removePair(id)
+})
+
+async function isolatedPair(name: string, direction: 'push' | 'pull') {
+  grant()
+  const left = join(directory, name)
+  const right = join(shared, name)
+  await Promise.all([mkdir(left), mkdir(right)])
+  const root = a.jobs.addRoot(left)
+  const here = { side: 'local' as const, root: root.id, path: '' }
+  const there = { side: 'remote' as const, peer: b.profile.id, share: shareId, path: name }
+  const id = await a.jobs.savePair({
+    name,
+    local: here,
+    peerId: there.peer,
+    share: shareId,
+    shareName: 'bob-code',
+    remotePath: name,
+    direction,
+    excludes: DEFAULT_EXCLUDES
+  })
+  return { left, right, here, there, id }
+}
+
+test('a first sync, a legacy baseline and a pane copy detect different bytes at the same time and size', async () => {
+  const { left, right, id, here, there } = await isolatedPair('same-times', 'push')
+  const stamp = new Date('2024-01-01T12:00:00Z')
+  const put = async (dir: string, bytes: string) => {
+    await writeFile(join(dir, 'file'), bytes)
+    await utimes(join(dir, 'file'), stamp, stamp)
+  }
+  await put(left, 'abc')
+  await put(right, 'xyz')
+  const first = await settle(a, await a.jobs.sync(id, 'push'), ['review'])
+  assert.equal(first.review?.copies, 1)
+  a.jobs.confirm(first.id)
+  await settle(a, first.id)
+  assert.equal(await readFile(join(right, 'file'), 'utf8'), 'abc')
+
+  // Simulate an old baseline which recorded equal times as a match without checking bytes.
+  await put(right, 'old')
+  a.store.savePair({ ...a.store.pair(id)!, verifiedBaseline: undefined })
+  const retry = await settle(a, await a.jobs.sync(id, 'push'), ['review'])
+  assert.equal(retry.review?.conflicts, 1)
+  a.jobs.confirm(retry.id)
+  await settle(a, retry.id)
+  assert.equal(await readFile(join(right, 'file'), 'utf8'), 'abc')
+  assert.equal(a.store.pair(id)?.verifiedBaseline, true)
+  const current = a.jobs.pairs().find((p) => p.id === id)!
+  await a.jobs.savePair({ ...current, name: 'renamed' })
+  assert.equal(a.store.pair(id)?.verifiedBaseline, true)
+  assert.deepEqual((await settle(a, await a.jobs.sync(id, 'push'))).changes, [])
+
+  await put(right, 'new')
+  const pane = await settle(a, a.jobs.transfer(there, ['file'], here))
+  assert.equal(pane.filesDone, 1)
+  assert.equal(await readFile(join(left, 'file'), 'utf8'), 'new')
+  assert.equal((await trashed(b)).filter((name) => name === 'file').length, 2)
+  a.jobs.removePair(id)
+})
+
+for (const direction of ['push', 'pull'] as const) {
+  test(
+    'review protects added and edited descendants while allowing unchanged directory removals: ' + direction,
+    async () => {
+      const { left, right, id } = await isolatedPair('pending-' + direction, direction)
+      const target = direction === 'push' ? right : left
+      await files(target, {
+        'added/inside/old': 'one',
+        'edited/inside/old': 'old',
+        'excluded/inside/old': 'one',
+        'unchanged/inside/foo': 'foo',
+        'unchanged/bar': 'bar',
+        empty: null
+      })
+      const stale = join(target, 'edited/inside/old')
+      const oldTime = new Date('2024-01-01T12:00:00Z')
+      await utimes(stale, oldTime, oldTime)
+      const run = await settle(a, await a.jobs.sync(id, direction), ['review'])
+      assert.equal(run.review?.deletes, 5)
+      await files(target, {
+        'added/inside/note': 'new work',
+        'edited/inside/old': 'new',
+        'excluded/inside/node_modules/dep': 'new dep'
+      })
+      a.jobs.confirm(run.id)
+      const done = await settle(a, run.id)
+      assert.deepEqual(done.errors.map((x) => x.path).sort(), ['added', 'edited', 'excluded'])
+      assert.deepEqual(done.changes.map((x) => x.path).sort(), ['empty', 'unchanged'])
+      assert.equal(await readFile(stale, 'utf8'), 'new')
+      assert.equal(await readFile(join(target, 'added/inside/note'), 'utf8'), 'new work')
+      assert.equal(await readFile(join(target, 'excluded/inside/node_modules/dep'), 'utf8'), 'new dep')
+      assert.deepEqual((await readdir(target)).sort(), ['added', 'edited', 'excluded'])
+      assert.equal(a.jobs.pairs().find((p) => p.id === id)?.lastRun?.state, 'partial')
+      a.jobs.removePair(id)
+    }
+  )
+}
+
+test('checked directory removal never falls back to the unchecked legacy request', async () => {
+  grant()
+  await mkdir(join(shared, 'legacy'))
+  const old = await raw(a, b, 'remove', { share: shareId, path: 'legacy', expect: { dir: true } })
+  assert.equal(old.status, 409)
+  assert.match(old.body, /更新/)
+  assert.ok((await stat(join(shared, 'legacy'))).isDirectory())
+  const calls: string[] = []
+  const remote = new RemoteTree(
+    {
+      shareRequest: async (_peer, route) => {
+        calls.push(route)
+        return Object.assign(Readable.from([JSON.stringify({ error: '未知请求。' })]), {
+          statusCode: 404
+        }) as unknown as IncomingMessage
+      }
+    },
+    b.profile.id,
+    shareId
+  )
+  await assert.rejects(remote.remove('legacy', { dir: true, mtime: 1, digest: 'a'.repeat(64) }), /更新/)
+  assert.deepEqual(calls, ['remove-tree'])
+  // An explicit, manual deletion remains supported.
+  assert.equal((await raw(a, b, 'remove', { share: shareId, path: 'legacy' })).status, 200)
+  await assert.rejects(stat(join(shared, 'legacy')))
 })
 
 test('a device that loses access is refused at once', async () => {

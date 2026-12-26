@@ -42,6 +42,7 @@ const api: NearlinkAPI = {
   downloadUpdate: () => invoke('update-download'),
   cancelUpdate: () => invoke('update-cancel'),
   installUpdate: () => invoke('update-install'),
+  rendererReady: () => invoke('update-renderer-ready'),
   openReleases: () => invoke('open-releases'),
   onUpdate: (listener) => subscribe('update-state', listener),
   onOpenPanel: (listener) => subscribe('open-panel', listener),

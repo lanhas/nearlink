@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { UpdateInstallMode, UpdateState } from '../../shared/types'
+import { discardPackage, JOB_ID, pruneUpdateCache } from './cache'
 import {
   newerVersion,
   RELEASE_BASE,
@@ -26,6 +27,7 @@ export interface DownloadedUpdate {
 }
 interface Options {
   currentVersion: string
+  startupJob?: string
   target: UpdateTarget | null
   publicKey: string
   directory: string
@@ -55,6 +57,7 @@ export class UpdateController extends EventEmitter {
   private downloaded?: DownloadedUpdate
   private abort?: AbortController
   private operation?: Promise<void>
+  private health?: Promise<void>
   constructor(private readonly options: Options) {
     super()
     this.state = {
@@ -80,10 +83,22 @@ export class UpdateController extends EventEmitter {
     })
   }
   async restore(): Promise<void> {
+    // A newly launched candidate shares the cache with the previous version. Keep the
+    // pending pointer and the package until the helper has decided whether to roll back.
+    if (this.options.startupJob && JOB_ID.test(this.options.startupJob)) return
     const pending = join(this.options.directory, 'pending.json')
+    let contents: string
     try {
-      const { id } = JSON.parse(await readFile(pending, 'utf8')) as { id: string }
-      if (!/^[\da-f-]{36}$/i.test(id) || !this.options.target) throw new Error('Invalid cache.')
+      contents = await readFile(pending, 'utf8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') await pruneUpdateCache(this.options.directory)
+      else this.reportError(new Error('无法读取更新缓存，请重新检查更新。'))
+      return
+    }
+    try {
+      const { id } = JSON.parse(contents) as { id: string }
+      if (typeof id !== 'string' || !JOB_ID.test(id) || !this.options.target)
+        throw new Error('Invalid cache.')
       const directory = join(this.options.directory, id)
       const bytes = await readFile(join(directory, 'update.json'))
       const signature = await readFile(join(directory, 'update.json.sig'))
@@ -107,12 +122,20 @@ export class UpdateController extends EventEmitter {
       this.signature = signature
       this.downloaded = { id, directory, path, version: manifest.version, target, artifact }
       this.set({ status: 'ready', latestVersion: manifest.version, progress: 100, downloaded: true })
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        await rm(pending, { force: true })
-        this.reportError(new Error('更新缓存已失效，请重新检查更新。'))
-      }
+    } catch {
+      await rm(pending, { force: true }).catch(() => {})
+      this.reportError(new Error('更新缓存已失效，请重新检查更新。'))
+    } finally {
+      await pruneUpdateCache(this.options.directory, this.downloaded?.id)
     }
+  }
+  private async discardDownloaded(): Promise<void> {
+    const cached = this.downloaded
+    if (!cached) return
+    this.downloaded = undefined
+    this.set({ downloaded: false, progress: 0 })
+    await rm(join(this.options.directory, 'pending.json'), { force: true })
+    await discardPackage(this.options.directory, cached.id)
   }
   private run(work: () => Promise<void>): Promise<void> {
     if (this.operation) return this.operation
@@ -157,6 +180,15 @@ export class UpdateController extends EventEmitter {
       ])
       const manifest = verifiedManifest(bytes, signature, this.options.publicKey, base)
       const artifact = this.options.target ? manifest.artifacts[this.options.target] : undefined
+      const cached = this.downloaded
+      if (
+        cached &&
+        (!artifact ||
+          cached.version !== manifest.version ||
+          cached.artifact.sha256 !== artifact.sha256 ||
+          cached.artifact.size !== artifact.size)
+      )
+        await this.discardDownloaded()
       if (!artifact) {
         // Installations that cannot replace themselves, or a release without a package
         // for this platform, still learn about the new version and link to the release.
@@ -167,17 +199,6 @@ export class UpdateController extends EventEmitter {
           installMode: 'manual'
         })
         return
-      }
-      const cached = this.downloaded
-      if (
-        cached &&
-        (cached.version !== manifest.version ||
-          cached.artifact.sha256 !== artifact.sha256 ||
-          cached.artifact.size !== artifact.size)
-      ) {
-        this.downloaded = undefined
-        await rm(join(this.options.directory, 'pending.json'), { force: true })
-        this.set({ downloaded: false, progress: 0 })
       }
       if (!newerVersion(manifest.version, this.options.currentVersion)) {
         this.set({ status: 'latest', latestVersion: this.options.currentVersion })
@@ -280,9 +301,7 @@ export class UpdateController extends EventEmitter {
       try {
         await verifyDownload(this.downloaded.path, this.downloaded.artifact)
       } catch (error) {
-        this.downloaded = undefined
-        await rm(join(this.options.directory, 'pending.json'), { force: true })
-        this.set({ downloaded: false, progress: 0 })
+        await this.discardDownloaded()
         throw error
       }
       const launch = await this.options.prepare(this.downloaded)
@@ -291,17 +310,24 @@ export class UpdateController extends EventEmitter {
       this.options.quit()
     })
   }
-  async markHealthy(id: string, profileId: string): Promise<void> {
-    if (!/^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i.test(id)) return
+  rendererReady(profileId: string): Promise<void> {
+    const id = this.options.startupJob
+    if (!id || !JOB_ID.test(id)) return Promise.resolve()
+    return (this.health ??= this.markHealthy(id, profileId))
+  }
+  private async markHealthy(id: string, profileId: string): Promise<void> {
     const directory = join(this.options.directory, id)
     try {
       const job = JSON.parse(await readFile(join(directory, 'job.json'), 'utf8')) as { version: string }
       if (job.version !== this.options.currentVersion) return
+      // Older helpers watch for existence, so expose the marker only once the write succeeds.
+      const temporary = join(directory, 'healthy.json.tmp')
       await writeFile(
-        join(directory, 'healthy.json'),
+        temporary,
         JSON.stringify({ version: this.options.currentVersion, profileId, pid: process.pid }),
         { mode: 0o600 }
       )
+      await rename(temporary, join(directory, 'healthy.json'))
     } catch {
       // A stale or unrelated launch argument must not affect startup.
     }

@@ -101,7 +101,7 @@ const sameFile = (a: BigIntStats, b: BigIntStats) =>
 
 // Read the closed output back from disk. Checking only the incoming bytes cannot
 // detect a short write or a change to the staging file itself.
-async function checkStagedImage(
+async function checkStagedAttachment(
   path: string,
   created: BigIntStats,
   file: Content,
@@ -130,8 +130,8 @@ async function checkStagedImage(
   }
 }
 
-/** Save every image through a private sibling. Never truncate the old destination or unlink it first. */
-export async function saveVerifiedImage(
+/** Save each attachment through a private sibling. Never truncate the old destination or unlink it first. */
+export async function saveVerifiedAttachment(
   path: string,
   destination: string,
   file: Attachment,
@@ -139,7 +139,7 @@ export async function saveVerifiedImage(
   signal?: AbortSignal
 ): Promise<void> {
   signal?.throwIfAborted()
-  if (!Number.isSafeInteger(file.size) || file.size <= 0 || !/^[a-f0-9]{64}$/.test(file.sha256))
+  if (!Number.isSafeInteger(file.size) || file.size < 0 || !/^[a-f0-9]{64}$/.test(file.sha256))
     throw new SourceChanged()
   const temporary = join(dirname(destination), '.nearlink-' + randomUUID() + '.part')
   const buffer = Buffer.allocUnsafe(Math.min(CHUNK_SIZE, file.size))
@@ -173,7 +173,7 @@ export async function saveVerifiedImage(
     }
     if (!stillRegistered()) throw new SourceChanged()
     signal?.throwIfAborted()
-    const checked = await checkStagedImage(temporary, created, file, buffer, signal)
+    const checked = await checkStagedAttachment(temporary, created, file, buffer, signal)
     if (!stillRegistered()) throw new SourceChanged()
     // Keep the last path check adjacent to publication. Portable rename cannot
     // prevent a same-user writer racing the last check in this directory.

@@ -379,6 +379,7 @@ export interface NearlinkAPI {
   downloadUpdate(): Promise<void>
   cancelUpdate(): Promise<void>
   installUpdate(): Promise<void>
+  rendererReady(): Promise<void>
   openReleases(): Promise<void>
   onUpdate(listener: (state: UpdateState) => void): () => void
   onOpenPanel(listener: (panel: 'updates' | 'settings') => void): () => void

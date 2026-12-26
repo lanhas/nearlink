@@ -26,11 +26,6 @@ import {
 import type { WireEvent, WireMessage } from '../../shared/validation'
 
 type Row = Record<string, string | number | null>
-export interface Delivery {
-  rowid: number
-  peerId: string
-  event: WireEvent
-}
 /** A peer stays online while its hellos keep arriving; the node re-checks every 5 seconds. */
 export const ONLINE_WINDOW = 16_000
 // A live device can stop reporting a particular transfer. This only changes the
@@ -51,7 +46,7 @@ export interface Base {
   remote: number
 }
 /** A sync pair as stored; `synced` is set once a baseline exists, even an empty one. */
-export type StoredPair = Omit<SyncPair, 'revision'> & { synced?: boolean }
+export type StoredPair = Omit<SyncPair, 'revision'> & { synced?: boolean; verifiedBaseline?: boolean }
 
 export const directId = (a: string, b: string): string =>
   `dm:${createHash('sha256').update([a, b].sort().join(':')).digest('hex')}`
@@ -532,19 +527,18 @@ export class Store {
     })
     return true
   }
-  pending(peer: string): Delivery[] {
-    return (
-      this.sql(
-        'SELECT rowid,peer_id,payload FROM deliveries WHERE peer_id=? AND done=0 ORDER BY rowid LIMIT 100'
-      ).all(peer) as Row[]
-    ).map((r) => ({
-      rowid: Number(r.rowid),
-      peerId: r.peer_id as string,
-      event: JSON.parse(r.payload as string)
-    }))
+  /** Read only the next live event. Deleting a later message can still withdraw it. */
+  nextPending(peer: string, deferred: ReadonlySet<string>): WireEvent | undefined {
+    const row = this.sql(
+      `SELECT payload FROM deliveries WHERE peer_id=$peer AND done=0
+        AND ($skip IS NULL OR json_extract(payload,'$.conversation.id') NOT IN (SELECT value FROM json_each($skip)))
+        ORDER BY rowid LIMIT 1`
+    ).get({ $peer: peer, $skip: deferred.size ? JSON.stringify([...deferred]) : null }) as Row | undefined
+    return row && JSON.parse(row.payload as string)
   }
-  delivered(rowid: number): void {
-    this.sql('UPDATE deliveries SET done=1 WHERE rowid=?').run(rowid)
+  delivered(peer: string, eventId: string): void {
+    // SQLite can reuse a deleted rowid while the acknowledgement is in flight.
+    this.sql('UPDATE deliveries SET done=1 WHERE peer_id=? AND event_id=?').run(peer, eventId)
   }
 
   private withReceipts(rows: Row[], now = Date.now()): Transfer[] {

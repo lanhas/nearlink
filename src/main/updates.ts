@@ -40,6 +40,7 @@ export async function createUpdater(options: {
   }
   return new UpdateController({
     currentVersion: app.getVersion(),
+    startupJob: process.argv.find((arg) => arg.startsWith('--nearlink-update-job='))?.split('=')[1],
     target: updateTarget(),
     directory: join(app.getPath('userData'), 'updates'),
     publicKey: await readFile(join(options.resources, 'update-public-key.pem'), 'utf8'),

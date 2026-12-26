@@ -21,10 +21,12 @@ const share = z.uuid()
 const path = z.string().max(4096)
 const time = z.number().finite().nonnegative()
 const size = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)
-const expect = z.union([
-  z.object({ dir: z.literal(true) }),
-  z.object({ dir: z.literal(false), size, mtime: time })
-])
+const fileExpect = z.object({ dir: z.literal(false), size, mtime: time })
+const treeExpect = z.object({
+  dir: z.literal(true),
+  mtime: z.number().finite(),
+  digest: z.string().regex(/^[a-f0-9]{64}$/)
+})
 const schemas = {
   list: z.object({ share, path }),
   scan: z.object({ share, path, exclude: z.array(z.string().max(300)).max(300) }),
@@ -39,12 +41,17 @@ const schemas = {
     size,
     mtime: time,
     exec: z.boolean(),
-    expect: expect.nullable().optional(),
+    expect: fileExpect.nullable().optional(),
     backup: z.boolean()
   }),
   abort: z.object({ upload: z.uuid() }),
   mkdir: z.object({ share, path }),
-  remove: z.object({ share, path, expect: expect.optional() }),
+  remove: z.object({
+    share,
+    path,
+    expect: z.union([fileExpect, z.object({ dir: z.literal(true) })]).optional()
+  }),
+  removeTree: z.object({ share, path, expect: treeExpect }),
   rename: z.object({ share, from: path, to: path })
 }
 /** An upload waiting for its next chunk is dropped after this long. */
@@ -256,7 +263,17 @@ export class ShareHost {
       }
       case 'remove': {
         const body = schemas.remove.parse(await jsonBody(request))
+        if (body.expect?.dir)
+          throw new FileError('发起同步的设备版本较旧，无法核对待删除的文件夹，请先更新 Nearlink。', 409)
         await this.open(actor, body.share, true).remove(body.path, body.expect)
+        respond(response, 200, { ok: true })
+        return
+      }
+      case 'remove-tree': {
+        const body = schemas.removeTree.parse(await jsonBody(request))
+        const controller = new AbortController()
+        response.on('close', () => controller.abort())
+        await this.open(actor, body.share, true).remove(body.path, body.expect, controller.signal)
         respond(response, 200, { ok: true })
         return
       }

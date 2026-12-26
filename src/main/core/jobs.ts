@@ -337,8 +337,15 @@ export class FileJobs {
     const remote = this.remote((pushing ? to : from) as RemoteLocation)
     const [localList, remoteList] = await Promise.all([local.list(''), remote.list('')])
     const fold = remoteList.caseInsensitive || (await local.caseInsensitive())
-    const sourceList = pushing ? localList : remoteList.entries
-    const targetList = pushing ? remoteList.entries : localList
+    const sourceList = new Map((pushing ? localList : remoteList.entries).map((item) => [item.name, item]))
+    // Carry every matching spelling into the planner, even for a single selected file.
+    const matches = new Map<string, FileEntry[]>()
+    for (const item of pushing ? remoteList.entries : localList) {
+      const key = keyOf(item.name, fold)
+      const list = matches.get(key)
+      if (list) list.push(item)
+      else matches.set(key, [item])
+    }
     const scan = async (side: 'local' | 'remote', name: string): Promise<TreeEntry[]> =>
       prefix(
         name,
@@ -349,17 +356,20 @@ export class FileJobs {
     const source: TreeEntry[] = [],
       target: TreeEntry[] = []
     for (const name of names) {
-      const item = sourceList.find((e) => e.name === name)
+      const item = sourceList.get(name)
       if (!item) throw new FileError(`「${name}」已不存在。`, 404)
-      const existing = targetList.find((e) => keyOf(e.name, fold) === keyOf(name, fold))
+      const key = keyOf(name, fold)
+      const candidates = matches.get(key) ?? []
+      matches.delete(key)
       source.push({ path: item.name, dir: item.dir, size: item.size, mtime: item.mtime })
-      if (existing)
+      for (const existing of candidates)
         target.push({ path: existing.name, dir: existing.dir, size: existing.size, mtime: existing.mtime })
-      if (!item.dir) continue
+      if (!item.dir || candidates.length > 1) continue
       job.phase = `正在读取「${item.name}」…`
       this.touch()
-      source.push(...(await scan(pushing ? 'local' : 'remote', item.name)))
-      if (existing?.dir) target.push(...(await scan(pushing ? 'remote' : 'local', existing.name)))
+      for (const child of await scan(pushing ? 'local' : 'remote', item.name)) source.push(child)
+      if (candidates[0]?.dir)
+        for (const child of await scan(pushing ? 'remote' : 'local', candidates[0].name)) target.push(child)
     }
     const { draft, outcome } = await this.apply(
       job,
@@ -394,7 +404,7 @@ export class FileJobs {
       this.touch()
       draft = plan({
         ...input,
-        identical: await this.compare(draft.check, input.from, local, remote, signal)
+        ...(await this.compare(draft.check, input.from, local, remote, signal))
       })
     }
     for (const skipped of draft.skipped) this.error(job, skipped.path, skipped.reason)
@@ -445,14 +455,14 @@ export class FileJobs {
     return { draft, outcome }
   }
 
-  /** Files of equal size but different times: which have identical contents on both sides. */
+  /** Equal sizes without a trusted baseline: only two successful reads can establish equality. */
   private async compare(
     check: Plan['check'],
     from: 'local' | 'remote',
     local: LocalTree,
     remote: RemoteTree,
     signal: AbortSignal
-  ): Promise<Set<string>> {
+  ): Promise<{ identical: Set<string>; unverified: Set<string> }> {
     const localSide = check.map((c) => (from === 'local' ? c.source : c.target))
     const remoteSide = check.map((c) => (from === 'local' ? c.target : c.source))
     const localHashes: (string | null)[] = []
@@ -471,15 +481,19 @@ export class FileJobs {
         signal
       )
     ])
-    return new Set(
-      check.filter((_, i) => localHashes[i] && localHashes[i] === remoteHashes[i]).map((c) => c.key)
-    )
+    const identical = new Set<string>(),
+      unverified = new Set<string>()
+    for (const [i, item] of check.entries()) {
+      if (!localHashes[i] || !remoteHashes[i]) unverified.add(item.key)
+      else if (localHashes[i] === remoteHashes[i]) identical.add(item.key)
+    }
+    return { identical, unverified }
   }
 
   pairs(): SyncPair[] {
     return this.context.store
       .pairs()
-      .map(({ synced: _, ...pair }) => ({ ...pair, revision: revisionOf(pair) }))
+      .map(({ synced: _, verifiedBaseline: _verified, ...pair }) => ({ ...pair, revision: revisionOf(pair) }))
   }
 
   private currentPair(id: string, revision: string): StoredPair {
@@ -546,11 +560,13 @@ export class FileJobs {
         .map((line) => line.slice(0, 300)),
       createdAt: existing?.createdAt ?? Date.now(),
       lastRun: existing?.lastRun,
-      synced: existing?.synced
+      synced: existing?.synced,
+      verifiedBaseline: existing?.verifiedBaseline
     }
     // Another folder on either side starts over: the old baseline describes other files.
     if (existing && changedTarget) {
       pair.synced = false
+      pair.verifiedBaseline = false
       pair.lastRun = undefined
       store.clearBaseline(pair.id)
     }
@@ -631,7 +647,13 @@ export class FileJobs {
         remote.scan('', pair.excludes, signal)
       ])
       const fold = remoteScan.caseInsensitive || (await local.caseInsensitive())
-      const baseline = pair.synced ? store.baseline(pair.id) : undefined
+      // Earlier releases could record different contents as equal based on mtime.
+      // Rebuild such baselines once, treating any target differences as conflicts.
+      const baseline = pair.synced
+        ? pair.verifiedBaseline
+          ? store.baseline(pair.id)
+          : new Map<string, Base>()
+        : undefined
       const source = pushing ? localEntries : remoteScan.entries
       const target = pushing ? remoteScan.entries : localEntries
       ;({ draft, outcome } = await this.apply(
@@ -683,7 +705,7 @@ export class FileJobs {
           : '没有同步任何项目。'
     this.finish(job, draft, outcome)
     this.record(
-      { ...pair, synced: true },
+      { ...pair, synced: true, verifiedBaseline: true },
       job,
       job.state === 'cancelled'
         ? 'cancelled'
@@ -715,7 +737,12 @@ export class FileJobs {
     }
     const current = this.context.store.pair(pair.id)
     if (current)
-      this.context.store.savePair({ ...current, synced: pair.synced || current.synced, lastRun: run })
+      this.context.store.savePair({
+        ...current,
+        synced: pair.synced || current.synced,
+        verifiedBaseline: pair.verifiedBaseline || current.verifiedBaseline,
+        lastRun: run
+      })
     this.context.changed()
   }
 

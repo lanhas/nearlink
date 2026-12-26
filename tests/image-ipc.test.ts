@@ -160,19 +160,20 @@ for (const direction of ['send', 'receive']) {
   }
 }
 
-async function exportFixture(t: TestContext, direction: string, size: number) {
+async function exportFixture(t: TestContext, direction: string, size: number, plain = false) {
   const dir = await mkdtemp(join(tmpdir(), 'nearlink-save-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  const source = join(dir, 'image.gif')
-  destination = join(dir, 'destination.gif')
-  await writeFile(source, gif(size))
+  const name = plain ? 'notes.txt' : 'image.gif'
+  const source = join(dir, name)
+  destination = join(dir, plain ? 'saved.txt' : 'destination.gif')
+  await writeFile(source, plain ? Buffer.alloc(size, 65) : gif(size))
   const file = {
     id: randomUUID(),
     direction,
     size,
     sha256: await hashFile(source),
-    mime: 'image/gif',
-    name: 'image.gif',
+    mime: plain ? 'text/plain' : 'image/gif',
+    name,
     state: 'complete',
     sourcePath: direction === 'send' ? source : '',
     localPath: direction === 'receive' ? source : ''
@@ -255,6 +256,37 @@ function stageFaults(t: TestContext) {
 }
 
 for (const direction of ['send', 'receive']) {
+  test(`${direction} non-image save verifies the original and preserves the destination on failure`, async (t) => {
+    const { save, dir, file, source } = await exportFixture(t, direction, 128, true)
+    await writeFile(destination, 'keep')
+    for (const bytes of [Buffer.alloc(file.size, 66), Buffer.from('short')]) {
+      await writeFile(source + '.new', bytes)
+      await rename(source + '.new', source)
+      await assert.rejects(save(), /变化/)
+      assert.equal(await readFile(destination, 'utf8'), 'keep')
+    }
+    await writeFile(source, Buffer.alloc(file.size, 65))
+    await assert.rejects(
+      save((i) => i < 3),
+      /变化/
+    )
+    const faults = stageFaults(t)
+    faults.set('partial')
+    await assert.rejects(save(), /ENOSPC/)
+    assert.equal(faults.hits, 1)
+    assert.equal(await readFile(destination, 'utf8'), 'keep')
+    assert.deepEqual((await readdir(dir)).sort(), ['notes.txt', 'saved.txt'])
+    faults.set('')
+    await save()
+    assert.equal(await hashFile(destination), file.sha256)
+  })
+
+  test(`${direction} save supports empty regular files`, async (t) => {
+    const { save } = await exportFixture(t, direction, 0, true)
+    await save()
+    assert.equal((await readFile(destination)).length, 0)
+  })
+
   for (const size of [35, cap, cap + 1]) {
     test(`${direction} save-as protects existing and absent targets on I/O faults at ${size} bytes`, async (t) => {
       const { save, dir, file } = await exportFixture(t, direction, size)

@@ -3,7 +3,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { WireMessage } from '../shared/validation'
 import { LanNode } from './core/node'
-import { stopImageExports } from './core/media'
+import { stopAttachmentExports } from './core/media'
 import { attachmentSummary } from './core/store'
 import { applicationMenu, createTray, type DesktopActions } from './desktop'
 import { wireIPC } from './ipc'
@@ -83,7 +83,7 @@ function stopNode(): Promise<void> {
   clearTimeout(filesRefresh)
   refresh = filesRefresh = undefined
   stopping = true
-  return stopImageExports()
+  return stopAttachmentExports()
     .then(() => node!.stop())
     .finally(() => {
       stopped = true
@@ -160,10 +160,7 @@ async function start(): Promise<void> {
     trash: (path) => shell.trashItem(path)
   })
   await node.start()
-  if (updateTesting() && process.env.NEARLINK_UPDATE_TEST_FAIL_VERSION === app.getVersion()) {
-    app.exit(1)
-    return
-  }
+  const failSnapshot = updateTesting() && process.env.NEARLINK_UPDATE_TEST_FAIL_VERSION === app.getVersion()
   preferences = new PreferenceService(node.store, DESKTOP_ID)
   preferences.applyAppearance()
   updater = await createUpdater({
@@ -210,12 +207,15 @@ async function start(): Promise<void> {
     node: () => node!,
     updater: () => updater!,
     preferences: () => preferences!,
-    snapshot: () => ({
-      ...node!.snapshot(),
-      version: app.getVersion(),
-      preferences: preferences!.snapshot(),
-      canOpenAtLogin: preferences!.canOpenAtLogin
-    }),
+    snapshot: () => {
+      if (failSnapshot) throw new Error('Simulated failure loading the initial snapshot.')
+      return {
+        ...node!.snapshot(),
+        version: app.getVersion(),
+        preferences: preferences!.snapshot(),
+        canOpenAtLogin: preferences!.canOpenAtLogin
+      }
+    },
     preferencesChanged: () => send('nearlink:changed')
   })
   node.on('change', scheduleRefresh)
@@ -226,8 +226,8 @@ async function start(): Promise<void> {
 
   if (dev) await window.loadURL(dev)
   else await window.loadURL('nearlink://app/index.html')
-  const job = process.argv.find((arg) => arg.startsWith('--nearlink-update-job='))
-  if (job) await updater.markHealthy(job.split('=')[1], node.profile.id)
+  // In rollback tests the document loads successfully but the app stays on its loading screen.
+  if (failSnapshot) setTimeout(() => app.exit(1), 2000)
   if (process.argv.includes('--nearlink-update-failed')) {
     updater.reportError(new Error('更新未完成，已重新打开应用。请重试或查看更新日志。'))
     setTimeout(() => showPanel('updates'), 500)

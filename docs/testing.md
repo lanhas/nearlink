@@ -31,6 +31,14 @@
 
 原生更新测试需要匹配内置公钥的 `NEARLINK_UPDATE_PRIVATE_KEY`；本地可从被 Git 忽略的 `.release-secrets/update-private-key.pem` 读取。密钥只用于测试清单签名，不传给测试应用。所有本地更新测试必须显式使用隔离数据目录；不覆盖真实用户安装。
 
+## v0.3.2 回归场景
+
+- `tests/delivery.test.ts` 延迟首条消息的回执，验证删除后新发消息不会被提前确认，离线队列中撤下的消息不会发出。`tests/core.test.ts` 验证群邀请延迟时私聊仍送达，邀请补齐后群消息保持顺序，以及取消后在满队列中重试接收。
+- `tests/files.test.ts` 覆盖同尺寸同时间的不同内容、重新核验旧基线、手动复制、确认期间更改子文件、保护大小写或 Unicode 冲突项，以及旧版远端拒绝整目录删除。
+- `tests/draft-ipc.test.ts` 检查批量添加失败及附件重复提交。`npm run smoke:ui` 用延迟的发送和粘贴请求验证切页、并行会话、失败重试和保留新附件，并从搜索结果点击同一会话的通知返回最新消息。
+- `tests/image-ipc.test.ts` 也覆盖普通附件的等长替换、截断、取消登记、写入失败及空文件，分别检查发送和接收两端。
+- `tests/updater.test.ts` 检查候选版本报告健康的时机、旧包和残留下载的回收、保留当前任务及日志。`npm run smoke:update` 在 macOS 与 AppImage 上模拟页面加载后首次读取快照失败，验证旧版恢复且更新包仍可重试。
+
 ## 验证边界
 
 测试节点运行在同一主机上的真实网络端点；这不等于已经在用户的实体 Mac、Windows、Linux、路由器和防火墙之间完成互通测试。Windows 原生构建和 GUI 测试由 GitHub Actions 的 Windows runner 执行，macOS 由 Mac runner 执行，Linux 由 Ubuntu runner 在虚拟显示中执行。Ubuntu 24.04 runner 限制非特权用户命名空间，CI 会放开该限制以运行未安装的 Electron；已安装的 .deb 自带 AppArmor 配置。Linux 的托盘、通知、Dock 角标和 pkexec 授权窗口需要在真实桌面会话中确认。

@@ -17,7 +17,7 @@ import { useChatTransfers, type useConversation } from '../hooks/data'
 import { Avatar, Loading, Mark } from '../components/ui'
 import type { FileAction } from '../components/FileCard'
 import { MessageList, type MessageTarget } from './MessageList'
-import { Composer, EMPTY_DRAFT, pastedKind, type Draft } from './Composer'
+import { Composer, pastedKind, type Draft } from './Composer'
 import { DetailsPanel, type DetailsView } from './Details'
 
 function scrollToMessage(id: string, fileId?: string) {
@@ -35,6 +35,7 @@ export function ChatView({
   forward,
   draft,
   setDraft,
+  sendDraft,
   addFiles,
   details,
   setDetails,
@@ -50,6 +51,7 @@ export function ChatView({
   forward: (message: Message) => void
   draft: Draft
   setDraft: (id: string, patch: Partial<Draft>) => void
+  sendDraft: (id: string) => Promise<boolean>
   addFiles: (id: string, files: DraftFile[]) => void
   details: DetailsView
   setDetails: (view: DetailsView) => void
@@ -68,7 +70,6 @@ export function ChatView({
   const stick = useRef(true)
   const restore = useRef<{ height: number; top: number } | null>(null)
   const [away, setAway] = useState(false)
-  const [sending, setSending] = useState('')
   const [removed, setRemoved] = useState('')
   const [copied, setCopied] = useState<{ id: string }>()
   useEffect(() => {
@@ -115,9 +116,11 @@ export function ChatView({
   const group = conversation.kind === 'group'
 
   useLayoutEffect(() => {
-    stick.current = true
+    stick.current = !view.history
     restore.current = null
     setAway(false)
+  }, [view.position, view.history])
+  useLayoutEffect(() => {
     if (!searchInput.current) input.current?.focus()
   }, [id])
   const openSearch = useCallback(() => {
@@ -150,7 +153,7 @@ export function ChatView({
       element.scrollTop = element.scrollHeight - restore.current.height + restore.current.top
       restore.current = null
     } else if (stick.current && !view.highlight) element.scrollTop = element.scrollHeight
-  }, [view.messages, view.highlight])
+  }, [view.messages, view.highlight, view.position])
   // Images and progress bars change the height after render; stay at the bottom if there.
   useEffect(() => {
     const element = scroller.current
@@ -169,7 +172,7 @@ export function ChatView({
       targetFile.current = undefined
     }, 40)
     return () => clearTimeout(timer)
-  }, [view.highlight, view.loaded])
+  }, [view.highlight, view.loaded, view.position])
 
   // Read only through the last rendered message. Scroll intent, keyboard focus and
   // a visible route alone do not mean that the end of the conversation is on screen.
@@ -197,23 +200,14 @@ export function ChatView({
   }, [id, visible, view.loaded, view.history, lastSeq, details, fail])
 
   const send = async (): Promise<void> => {
-    if (!visible || (!draft.text.trim() && !draft.files.length) || sending === id) return
-    setSending(id)
-    try {
-      await api.send(
-        id,
-        draft.text,
-        draft.files.map((f) => f.token)
-      )
-      setDraft(id, EMPTY_DRAFT)
+    if (!visible || draft.sending) return
+    const sent = await sendDraft(id)
+    if (!input.current) return
+    if (sent) {
       stick.current = true
       if (view.history) await backToLatest()
-    } catch (error) {
-      fail(error)
-    } finally {
-      setSending('')
-      requestAnimationFrame(() => input.current?.focus())
     }
+    requestAnimationFrame(() => input.current?.focus())
   }
   const copy = useCallback(
     (text: string, notice = '已复制') => {
@@ -257,12 +251,16 @@ export function ChatView({
       const kind = pastedKind(event.clipboardData)
       if (!kind) return
       event.preventDefault()
+      if (draft.sending) {
+        notify('正在发送，请稍后添加附件。')
+        return
+      }
       if (kind === 'files') pasteFiles(Array.from(event.clipboardData.files))
       else pasteImage()
     }
     document.addEventListener('paste', paste)
     return () => document.removeEventListener('paste', paste)
-  }, [visible, pasteFiles, pasteImage])
+  }, [visible, draft.sending, notify, pasteFiles, pasteImage])
 
   const menu = useCallback(
     async (message: Message, target: MessageTarget) => {
@@ -488,7 +486,7 @@ export function ChatView({
         </div>
         <Composer
           draft={draft}
-          busy={sending === id}
+          busy={Boolean(draft.sending)}
           input={input}
           placeholder={self ? '记点什么…' : `发送给${group ? ' # ' : ' '}${conversation.title}`}
           onText={(text) => setDraft(id, { text })}

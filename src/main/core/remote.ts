@@ -70,6 +70,7 @@ function entry(data: unknown): TreeEntry {
     dir: e.dir,
     size: e.size as number,
     mtime: e.mtime,
+    ...(typeof e.ctime === 'number' && Number.isFinite(e.ctime) ? { ctime: e.ctime } : {}),
     ...(e.exec === true ? { exec: true } : {}),
     ...(e.kept === true ? { kept: true } : {})
   }
@@ -256,8 +257,25 @@ export class RemoteTree {
   async mkdir(path: string): Promise<void> {
     await this.call('mkdir', { path: this.at(path) })
   }
-  async remove(path: string, expect?: Expect): Promise<void> {
-    await this.call('remove', { path: this.at(path), expect }, { timeout: 300_000 })
+  async remove(path: string, expect?: Expect, signal?: AbortSignal): Promise<void> {
+    // Old peers silently strip extra fields from {dir:true}. Never retry a checked
+    // folder removal on the legacy route, where it would lose its precondition.
+    try {
+      await this.call(
+        expect?.dir ? 'remove-tree' : 'remove',
+        { path: this.at(path), expect },
+        { signal, timeout: 300_000 }
+      )
+    } catch (error) {
+      if (
+        expect?.dir &&
+        error instanceof RemoteError &&
+        error.status === 404 &&
+        error.message === '未知请求。'
+      )
+        throw new RemoteError('对方版本较旧，无法核对待删除的文件夹，请先在对方设备上更新 Nearlink。', 409)
+      throw error
+    }
   }
   async rename(from: string, to: string): Promise<void> {
     await this.call('rename', { from: this.at(from), to: this.at(to) })
